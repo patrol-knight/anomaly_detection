@@ -3,9 +3,17 @@
 <package format="3">
   <name>lying_down_detection</name>
   <version>0.0.0</version>
-  <description>TODO: Package description</description>
+  <description>ROS 2 package for rendering skeleton detections and flagging man-down poses.</description>
   <maintainer email="kko@knightscope.com">smores</maintainer>
-  <license>TODO: License declaration</license>
+  <license>MIT</license>
+
+  <depend>rclpy</depend>
+  <depend>sensor_msgs</depend>
+  <depend>cv_bridge</depend>
+  <depend>skeleton_detection</depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

@@ -1,0 +1,27 @@
+# Anomaly-detection process container -- joins mission_manager's own
+# docker-compose.yml stack (zenohd/backend/frontend) rather than running its
+# own zenohd, same pattern as zenoh_bridge/docker-compose.yml. Requires
+# mission_manager's stack to already be up (`docker compose up` in
+# mission_manager/), since this file intentionally has no zenohd of its own
+# and joins its network instead.
+#
+# Usage (from anomaly_detection/):
+#   docker compose up --build
+services:
+  anomaly-detection:
+    build:
+      context: .
+    # --loop so a long-running container demos continuously instead of
+    # restart-looping on example.py's default single-shot-then-exit.
+    command:
+      - python3
+      - example.py
+      - --zenoh-router
+      - tcp/zenohd:7447
+      - --loop
+    restart: unless-stopped
+
+networks:
+  default:
+    name: mission_manager_default
+    external: true

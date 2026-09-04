@@ -1,8 +1,0 @@
-lying_down_node:
-  ros__parameters:
-    input_topic: /skeleton_detection/frame
-    output_topic: /man_down
-    source_width: 800
-    source_height: 600
-    output_width: 800
-    output_height: 600

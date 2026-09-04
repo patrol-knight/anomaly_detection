@@ -1,3 +1,46 @@
+# Anomaly Detection
+
+Standalone Zenoh-based anomaly detection service. All dataflow goes through
+Zenoh via the [`transport`](./transport) SDK instead of ROS2. 
+
+## Current structure
+
+- [`transport/`](./transport): `ZenohTransport` SDK. Wraps every Zenoh
+  key expression and pub/sub call so detection code never imports `zenoh`
+  directly. See [`transport/keys.py`](./transport/keys.py) for the wire
+  contract (shared with `mission_manager`'s `ZenohGateway`).
+- [`example.py`](./example.py) -- working end-to-end demo: subscribes to
+  IoT device positions, "detects" a random anomaly near one of them, and
+  publishes it. Proves the transport wiring works before any real
+  detection logic exists. Run with `--loop` for a continuous background
+  demo, or one-shot (default) for a deterministic test.
+- [`main.py`](./main.py) -- the real entrypoint. **Not functional yet**.
+- [`Dockerfile`](./Dockerfile) / [`docker-compose.yml`](./docker-compose.yml)
+  -- containerizes this service.
+
+
+### Run with Docker
+
+This service has no `zenohd` of its own right now. It defaultly joins `mission_manager`'s
+Docker network (but I plan to add standalone router to run it for testing), so it should start `mission_manager`'s stack first (`docker compose up`
+in `mission_manager/`), then from this directory:
+
+```bash
+docker compose up --build
+```
+
+This runs `example.py --loop` against `tcp/zenohd:7447` on the
+`mission_manager_default` network, restarting unless stopped.
+
+## Legacy: ROS 2 package
+
+> Everything below describes the original ROS 2 `lying_down_detection`
+> package. This repo no longer builds or runs on ROS 2 -- see "Current
+> structure" above for how things work now. The section is kept because
+> [`lying_down_detection/rendering.py`](./lying_down_detection/rendering.py)'s
+> man-down heuristic (bbox width > height) is a useful reference for
+> whoever implements anomaly detection's real detection logic.
+
 # lying_down_detection
 
 ROS 2 package for detecting people who appear to be lying down from

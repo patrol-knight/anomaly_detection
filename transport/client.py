@@ -1,48 +1,57 @@
 import json
+import time
 import uuid
+import zenoh
 import logging
 
-from typing import Callable
-from datetime import datetime, timezone
-
 from . import keys
+from .utils import iso8601_now
 
 logger = logging.getLogger(__name__)
 
 
-def _iso8601_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
 class ZenohTransport:
     """Zenoh pub/sub, wrapped as class methods so detection code never has
-    to import `zenoh` or know a single key expression.
-
-    Real `zenoh` is imported lazily inside `connect()`, so this module stays
-    importable without `eclipse-zenoh` installed.
+    to import `zenoh` or know a single key expression. Deliberately minimal
+    -- only what main.py's real detection loop needs (subscribe_skeletons,
+    publish_anomaly). Anything only example.py needs (e.g.
+    subscribe_device_states) belongs on a subclass there, not here.
 
     Usage:
         with ZenohTransport(router="tcp/localhost:7447") as transport:
-            transport.subscribe_device_states(on_device_state)
+            for frame in transport.subscribe_skeletons():
+                ...
             transport.publish_anomaly(x, y, "lying_down", confidence=0.9)
     """
 
-    def __init__(self, router: str = "tcp/localhost:7447", mode: str = "client") -> None:
+    def __init__(
+        self, router: str = "tcp/localhost:7447", mode: str = "client", max_queue: int = 128
+    ) -> None:
         self._router = router
         self._mode = mode
         self._session = None
         self._subscribers: list = []
+        self.max_queue = max_queue
 
-    def connect(self) -> "ZenohTransport":
+    def connect(self, retry_interval_sec: float = 1.0) -> "ZenohTransport":
         if self._session is not None:
-            return self  # already connected; idempotent
-
-        import zenoh  # isolated import: only required once a transport actually connects
+            return self
 
         config = zenoh.Config()
         config.insert_json5("mode", json.dumps(self._mode))
         config.insert_json5("connect/endpoints", json.dumps([self._router]))
-        self._session = zenoh.open(config)
+
+        while True:
+            try:
+                self._session = zenoh.open(config)
+                break
+            except Exception as exc:
+                logger.warning(
+                    "ZenohTransport couldn't reach router at %s (%s) -- retrying in %.0fs",
+                    self._router, exc, retry_interval_sec,
+                )
+                time.sleep(retry_interval_sec)
+
         logger.info("ZenohTransport connected to %s", self._router)
         return self
 
@@ -66,62 +75,36 @@ class ZenohTransport:
             raise RuntimeError("ZenohTransport is not connected -- call connect() first")
         return self._session
 
-    def subscribe_device_states(
-        self, callback: Callable[[dict], None], device_id: str = "*"
-    ) -> None:
-        """Subscribes to mission-manager/devices/{device_id}/state and calls
-        `callback(payload)` with the decoded JSON body per sample -- the
-        same DeviceState shape mission_manager/backend/models/device.py
-        defines (device_id, type, pose: {x, y, ...}, ...). A malformed
-        payload is logged and dropped rather than raised into Zenoh's own
-        callback thread.
+    def subscribe_skeletons(self, device_id: str = "*"):
+        """Subscribes to devices/{device_id}/skeleton, pull style -- iterate
+        the returned generator yourself
+        (`for frame in transport.subscribe_skeletons(): ...`). Backed by a
+        `RingChannel(self.max_queue)`, so a slow consumer drops the oldest
+        buffered frame instead of blocking Zenoh's delivery thread.
+
+        Args:
+            device_id: "*" (default) fans in every publishing device,
+                interleaved by arrival order; a specific ID subscribes to
+                just that device.
+
+        Returns:
+            Generator of JSON-decoded frames (docs/topic_format.md §1.2). A
+            malformed payload is logged and skipped, not raised.
         """
         session = self._require_session()
-
-        def _on_sample(sample) -> None:
-            try:
-                payload = json.loads(bytes(sample.payload).decode("utf-8"))
-            except (ValueError, UnicodeDecodeError) as exc:
-                logger.warning("Discarding malformed device-state payload: %s", exc)
-                return
-            callback(payload)
-
-        subscriber = session.declare_subscriber(keys.device_state(device_id), _on_sample)
+        subscriber = session.declare_subscriber(
+            keys.device_skeleton(device_id), zenoh.handlers.RingChannel(self.max_queue)
+        )
         self._subscribers.append(subscriber)
 
-    def subscribe_skeletons(self, device_id: str = "*"):
-        """TODO: not implemented yet.
+        def _frames():
+            for sample in subscriber:
+                try:
+                    yield json.loads(bytes(sample.payload).decode("utf-8"))
+                except (ValueError, UnicodeDecodeError) as exc:
+                    logger.warning("Discarding malformed skeleton payload: %s", exc)
 
-        skeleton_detection's Zenoh wire payload isn't finalized (no
-        zenoh_bridge relay publishes it yet -- see
-        skeleton_detection/msg/SkeletonFrame + PersonSkeleton for the ROS
-        shape this will eventually mirror). Pull style, not callback style
-        -- once implemented this returns a blocking handle you iterate
-        yourself, so your detection loop stays explicit:
-
-            transport = ZenohTransport(...).connect()
-            skeletons = transport.subscribe_skeletons()
-            for frame in skeletons:
-                finding = detector.detect(frame)
-                if finding is not None:
-                    transport.publish_anomaly(...)
-
-        `frame` will be JSON-decoded, shaped roughly as `{"device_id": ...,
-        "time": ..., "frame_index": ..., "persons": [{"person_id": ...,
-        "score": ..., "bbox": [...], "joints": [...],
-        "position": {"x": ..., "y": ...}}, ...]}`.
-
-        To implement: `return self._require_session().declare_subscriber(
-        keys.device_skeleton(device_id))` -- passing no `handler` makes
-        declare_subscriber return an iterable/`.recv()`-able handle instead
-        of requiring a callback (see subscribe_device_states above for the
-        callback-style alternative, used there for consistency with
-        mission_manager/backend's own ZenohGateway).
-        """
-        raise NotImplementedError(
-            "ZenohTransport.subscribe_skeletons is not implemented yet -- "
-            "see the TODO in transport/client.py"
-        )
+        return _frames()
 
     def publish_anomaly(
         self,
@@ -136,7 +119,7 @@ class ZenohTransport:
         anomaly_id: str | None = None,
     ) -> dict:
         """Publishes an Anomaly-shaped payload to
-        mission-manager/anomalies/{anomaly_id}/state -- picked up as-is by
+        anomalies/{anomaly_id}/state -- picked up as-is by
         the backend's ZenohGateway.ingest_anomaly_payload() (see
         mission_manager/backend/models/anomaly.py for the exact shape;
         note the wire field is `type`, not `anomaly_type`). Returns the
@@ -145,7 +128,7 @@ class ZenohTransport:
         session = self._require_session()
 
         anomaly_id = anomaly_id or f"anomaly-{uuid.uuid4().hex[:8]}"
-        now = _iso8601_now()
+        now = iso8601_now()
         payload = {
             "anomaly_id": anomaly_id,
             "x": x,

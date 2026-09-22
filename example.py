@@ -21,13 +21,49 @@ For a continuous background demo (a new anomaly every 15-45s, forever) use
 """
 
 import os
+import json
 import math
 import time
 import random
+import logging
 import argparse
 import threading
 
 from transport import ZenohTransport
+
+logger = logging.getLogger(__name__)
+
+
+class ExampleZenohTransport(ZenohTransport):
+    """Adds subscribe_device_states() on top of ZenohTransport -- only this
+    demo needs IoT device positions, so it doesn't belong on the production
+    transport (main.py only ever needs subscribe_skeletons/publish_anomaly).
+    """
+
+    @staticmethod
+    def device_state(device_id: str = "*") -> str:
+        return f"devices/{device_id}/state"
+
+    def subscribe_device_states(self, callback, device_id: str = "*") -> None:
+        """Subscribes to devices/{device_id}/state and calls
+        `callback(payload)` with the decoded JSON body per sample -- the
+        same DeviceState shape mission_manager/backend/models/device.py
+        defines (device_id, type, pose: {x, y, ...}, ...). A malformed
+        payload is logged and dropped rather than raised into Zenoh's own
+        callback thread.
+        """
+        session = self._require_session()
+
+        def _on_sample(sample) -> None:
+            try:
+                payload = json.loads(bytes(sample.payload).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError) as exc:
+                logger.warning("Discarding malformed device-state payload: %s", exc)
+                return
+            callback(payload)
+
+        subscriber = session.declare_subscriber(self.device_state(device_id), _on_sample)
+        self._subscribers.append(subscriber)
 
 
 class AnomalyDetector(object):
@@ -86,7 +122,7 @@ class AnomalyDetector(object):
         return r * math.cos(theta), r * math.sin(theta)
 
     @staticmethod
-    def publish_finding(transport: ZenohTransport, finding: dict) -> dict:
+    def publish_finding(transport: ExampleZenohTransport, finding: dict) -> dict:
         return transport.publish_anomaly(
             finding["x"],
             finding["y"],
@@ -121,12 +157,13 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    transport = ZenohTransport(router=args.zenoh_router).connect()
+    transport = ExampleZenohTransport(router=args.zenoh_router)
     detector  = AnomalyDetector(args.radius_m, args.min_confidence, args.max_confidence)
-    transport.subscribe_device_states(detector.on_device_state)
-    print(f"[example] connected to {args.zenoh_router}, watching IoT device positions")
 
     try:
+        transport.connect()
+        transport.subscribe_device_states(detector.on_device_state)
+        print(f"[example] connected to {args.zenoh_router}, watching IoT device positions")
         if not args.loop:
             finding = detector.wait_for_detection(args.wait_timeout_sec)
             if finding is None:

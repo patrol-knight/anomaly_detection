@@ -1,0 +1,22 @@
+# example.py's random-sample anomaly demo. Same networking assumption as the
+# root docker-compose.yml (main.py) -- see there for why network_mode: host
+# and the tcp/localhost:7447 fallback are safe here specifically (no other
+# same-machine service this needs container-name DNS with). For a real
+# deployment, ZENOH_ROUTER needs to be that machine's real, LAN-reachable
+# address, e.g. tcp/192.168.1.10:7447.
+#
+# Usage (from docker/) -- non-default filename, needs -f:
+#   ZENOH_ROUTER=tcp/192.168.1.10:7447 docker compose -f docker-compose.example.yml up --build
+name: anomaly-detection-example
+services:
+  example:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    network_mode: host
+    environment:
+      - ZENOH_ROUTER=${ZENOH_ROUTER:-tcp/localhost:7447}
+    # --loop so a long-running container demos continuously instead of
+    # restart-looping on example.py's default single-shot-then-exit.
+    command: ["example.py", "--loop"]
+    restart: unless-stopped

@@ -15,22 +15,38 @@ Zenoh via the [`transport`](./transport) SDK instead of ROS2.
   detection logic exists. Run with `--loop` for a continuous background
   demo, or one-shot (default) for a deterministic test.
 - [`main.py`](./main.py) -- the real entrypoint. **Not functional yet**.
-- [`Dockerfile`](./Dockerfile) / [`docker-compose.yml`](./docker-compose.yml)
-  -- containerizes this service.
+- [`anomaly_detection/`](./anomaly_detection): `AnomalyDetector`, the class
+  `main.py` drives -- kept in its own package rather than inline in
+  `main.py`, closer to how a real deployable service is laid out.
+- [`docker/Dockerfile`](./docker/Dockerfile) -- builds this service's image.
+  [`docker-compose.yml`](./docker-compose.yml) runs `main.py`;
+  [`docker/docker-compose.example.yml`](./docker/docker-compose.example.yml)
+  runs `example.py`'s demo instead.
 
 
 ### Run with Docker
 
-This service has no `zenohd` of its own right now. It defaultly joins `mission_manager`'s
-Docker network (but I plan to add standalone router to run it for testing), so it should start `mission_manager`'s stack first (`docker compose up`
-in `mission_manager/`), then from this directory:
+Neither compose file has a `zenohd` of its own -- anomaly detection normally
+runs on its own device, separate from wherever `mission_manager` (and its
+zenohd) actually is, so `ZENOH_ROUTER` needs to be that machine's real,
+LAN-reachable address:
 
 ```bash
+# the real entrypoint (main.py), from this directory
 docker compose up --build
+
+# example.py's demo instead, from docker/
+docker compose -f docker-compose.example.yml up --build
 ```
 
-This runs `example.py --loop` against `tcp/zenohd:7447` on the
-`mission_manager_default` network, restarting unless stopped.
+Both services run with `network_mode: host` (verified live), so if
+`ZENOH_ROUTER` is left unset, the default (`tcp/localhost:7447`) reaches a
+router running on this same machine -- e.g. `scripts/test_zenohd.sh` -- the
+same way any non-Docker local process would. That default would silently
+never connect on a bridge-networked container instead (its "localhost" is
+the container itself, not the host); host networking is what makes the
+"same address whether local or containerized" story actually true here.
+Both restart unless stopped.
 
 ## Legacy: ROS 2 package
 

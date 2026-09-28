@@ -23,7 +23,7 @@ flowchart LR
 
 ### 1.1 ROS2 topic (source)
 
-The skeleton detection node publishes the topic `/skeleton_detection/frame` as `skeleton_detection/msg/SkeletonFrame` per input frame, and the zenoh bridge node subscribes to it and turns it into zenoh topics:
+The skeleton detection node publishes the topic `/skeleton_detection/frame` as `patrolknight_msgs/msg/SkeletonFrame` once per processed input frame, and the zenoh bridge node subscribes to it and turns it into zenoh topics:
 
 ```sh
 # SkeletonFrame.msg
@@ -39,24 +39,24 @@ float32[4] bbox
 float32[] joints
 int32[] connections
 geometry_msgs/Point position
+float32 depth
 ```
 
-In the `/skeleton_detection/msg/PersonSkeleton.msg`, it will contain:
-- `bbox` is the boundary box `[x, y, w, h]` of the person in image pixels, always present — detections with no visible keypoints (so no bbox can be derived) are dropped upstream rather than published with a sentinel.
+In `PersonSkeleton.msg`:
+- `bbox` is the boundary box `[x, y, w, h]` of the person in image pixels. It is not clipped, so it can extend past the image edge.
 - `joints` is 17 COCO keypoints flattened into one array as consecutive `[x, y, confidence]` triples (51 floats).
 - `connections` is 19 joint-index pairs flattened the same way (38 ints), always the same fixed set per frame.
-- `position` is world-frame `(x, y)`. Currently hardcoded to `(0, 0)` until real localization is wired in upstream.
+- `position` is the person's 3D point in meters in the **camera colour optical frame** (`x` right, `y` down, `z` forward), not the world frame. All three are `NaN` when depth is unavailable for that person (no depth stream, no valid depth reading at the person's confident keypoints, or bbox fully outside the image). The person is still published in that case.
+- `depth` is the Euclidean camera-to-person distance in meters, `NaN` when unavailable.
 
 ### 1.2 JSON format
 
 This is what the bridge node hands to Anomaly Detection (same shape read
 back from a dumped file for offline testing) — the ROS2 arrays above
 reshaped into nested per-joint/per-pair arrays, with `device_id` added.
-Both `bbox` and `position` are passed through as-is — `bbox` is always a
-real box (no-bbox detections are dropped before publishing),
-and `position` is always present, currently `(0, 0)` until it's actually
-meaningful upstream. Anomaly Detection is expected to use
-`persons[].position` as the anomaly's `x`/`y` at that point.
+The bridge converts `position` from the camera optical frame into the
+world frame `[x, y]` using the camera mounting offset and the device pose.
+Anomaly Detection uses `persons[].position` as the anomaly's `x`/`y`.
 
 ```json
 {
@@ -86,7 +86,7 @@ meaningful upstream. Anomaly Detection is expected to use
 | `persons[].bbox` | `[x, y, w, h]` in image pixels, always present |
 | `persons[].joints` | 17 `[x, y, confidence]` COCO keypoints |
 | `persons[].connections` | 19 `[i, j]` joint-index pairs (fixed, always the same) |
-| `persons[].position` | `[x, y]` world-frame location. This is where the anomaly's `x`/`y` is meant to come from, once it's actually computed upstream (still a `(0, 0)` placeholder right now) |
+| `persons[].position` | `[x, y]` world-frame location in meters, source of the anomaly's `x`/`y`. `[null, null]` when depth was unavailable for this person |
 
 This is the same shape either way — live over the bridge, or read back from
 a dumped JSON file for testing without a live pipeline running.

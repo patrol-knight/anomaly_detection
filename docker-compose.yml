@@ -3,17 +3,9 @@
 # zenohd) actually is, so ZENOH_ROUTER needs to be that machine's real,
 # LAN-reachable address for a real deployment, e.g. tcp/192.168.1.10:7447.
 #
-# network_mode: host (not a custom/default bridge network) is deliberate --
-# this container has no other same-machine service it needs container-name
-# DNS with (unlike iot/docker-compose.yml's zenoh_bridge, which shares
-# ros-net with realsense for DDS), so there's no downside, and it means the
-# tcp/localhost:7447 fallback below actually reaches a router on this same
-# host (verified live) -- with a bridge network instead, a container's own
-# "localhost" is itself, not the host, and that fallback would silently
-# never connect.
-#
 # Usage (from repo root):
 #   ZENOH_ROUTER=tcp/192.168.1.10:7447 docker compose up --build
+
 services:
   anomaly-detection:
     build:

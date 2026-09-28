@@ -1,25 +1,9 @@
 #!/usr/bin/env python3
-"""Real anomaly-detection entrypoint. Same shape as example.py: connect a
-ZenohTransport, run a detector, publish findings -- but driven by skeleton
-frames instead of example.py's random-IoT-radius demo, and read the same
-way example.py's own AnomalyDetector.detect() is used: main() pulls one
-frame at a time in an explicit loop, calls detect() on it, and publishes
-whatever comes back. Nothing runs inside a background callback.
 
-TODO(teammate): this file is a starting skeleton, not a working detector.
-Everything marked TODO below is yours to fill in. In short:
-
-  1. Implement AnomalyDetector.detect() in anomaly_detection/detector.py
-     with your real lying-down (or other) detection logic.
-  2. Uncomment the main loop below once that's done -- it already pulls
-     from ZenohTransport.subscribe_skeletons() (transport/client.py), which
-     is implemented: `for frame in skeletons: ...`, one JSON-decoded frame
-     per device per call, fanned in from every publishing device.
-"""
-
-import argparse
 import os
 import time
+
+import argparse
 
 from transport import ZenohTransport
 from anomaly_detection import AnomalyDetector

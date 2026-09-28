@@ -10,22 +10,12 @@ from .utils import iso8601_now
 logger = logging.getLogger(__name__)
 
 
-class ZenohTransport:
-    """Zenoh pub/sub, wrapped as class methods so detection code never has
-    to import `zenoh` or know a single key expression. Deliberately minimal
-    -- only what main.py's real detection loop needs (subscribe_skeletons,
-    publish_anomaly). Anything only example.py needs (e.g.
-    subscribe_device_states) belongs on a subclass there, not here.
-
-    Usage:
-        with ZenohTransport(router="tcp/localhost:7447") as transport:
-            for frame in transport.subscribe_skeletons():
-                ...
-            transport.publish_anomaly(x, y, "lying_down", confidence=0.9)
-    """
-
+class ZenohTransport(object):
     def __init__(
-        self, router: str = "tcp/localhost:7447", mode: str = "client", max_queue: int = 128
+        self, 
+        router: str = "tcp/localhost:7447", 
+        mode: str = "client", 
+        max_queue: int = 128
     ) -> None:
         self._router = router
         self._mode = mode
@@ -76,21 +66,6 @@ class ZenohTransport:
         return self._session
 
     def subscribe_skeletons(self, device_id: str = "*"):
-        """Subscribes to devices/{device_id}/skeleton, pull style -- iterate
-        the returned generator yourself
-        (`for frame in transport.subscribe_skeletons(): ...`). Backed by a
-        `RingChannel(self.max_queue)`, so a slow consumer drops the oldest
-        buffered frame instead of blocking Zenoh's delivery thread.
-
-        Args:
-            device_id: "*" (default) fans in every publishing device,
-                interleaved by arrival order; a specific ID subscribes to
-                just that device.
-
-        Returns:
-            Generator of JSON-decoded frames (docs/topic_format.md §1.2). A
-            malformed payload is logged and skipped, not raised.
-        """
         session = self._require_session()
         subscriber = session.declare_subscriber(
             keys.device_skeleton(device_id), zenoh.handlers.RingChannel(self.max_queue)
@@ -118,13 +93,6 @@ class ZenohTransport:
         frame_id: str = "map",
         anomaly_id: str | None = None,
     ) -> dict:
-        """Publishes an Anomaly-shaped payload to
-        anomalies/{anomaly_id}/state -- picked up as-is by
-        the backend's ZenohGateway.ingest_anomaly_payload() (see
-        mission_manager/backend/models/anomaly.py for the exact shape;
-        note the wire field is `type`, not `anomaly_type`). Returns the
-        dict that was published.
-        """
         session = self._require_session()
 
         anomaly_id = anomaly_id or f"anomaly-{uuid.uuid4().hex[:8]}"

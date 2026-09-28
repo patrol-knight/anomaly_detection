@@ -1,6 +1,3 @@
 eclipse-zenoh>=1.0
-
-# Only needed by lying_down_detection/rendering.py, which isn't wired into
-# main.py/example.py yet -- kept installable as reference code.
-opencv-python-headless>=4.8
+opencv-python>=4.8
 numpy>=1.24

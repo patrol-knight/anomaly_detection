@@ -1,14 +1,4 @@
-class AnomalyDetector:
-    """TODO(teammate): replace with real detection logic.
-
-    detect(frame) is called once per incoming skeleton frame (see main.py's
-    loop) and should return a finding dict -- {"x", "y", "confidence",
-    "source_device_id"} -- or None if nothing anomalous is in this frame.
-    Mirrors example.py's AnomalyDetector.detect(): the caller (main(), here)
-    decides what to do with a finding, this class only decides whether one
-    exists.
-    """
-
+class AnomalyDetector(object):
     def detect(self, frame: dict) -> dict | None:
         # TODO: replace this with real detection. `frame` is JSON shaped
         # roughly like (see transport/client.py's subscribe_skeletons

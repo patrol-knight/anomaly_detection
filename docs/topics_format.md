@@ -1,4 +1,4 @@
-# Topic Formats
+# ROS2/Zenoh Topcis Format
 
 Two JSON formats to agree on:
 

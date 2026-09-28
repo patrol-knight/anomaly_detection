@@ -1,53 +1,59 @@
 # Anomaly Detection
 
-Standalone Zenoh-based anomaly detection service. All dataflow goes through
-Zenoh via the [`transport`](./transport) SDK instead of ROS2. 
+Standalone anomaly detection service. It subscribes to skeleton frames and
+publishes anomalies over Zenoh.
 
-## Current structure
+## Structure
 
-- [`transport/`](./transport): `ZenohTransport` SDK. Wraps every Zenoh
-  key expression and pub/sub call so detection code never imports `zenoh`
-  directly. See [`transport/keys.py`](./transport/keys.py) for the wire
-  contract (shared with `mission_manager`'s `ZenohGateway`).
-- [`experiment/`](./experiment) -- working end-to-end test: subscribes to
-  IoT tower states, raises a random anomaly in one tower's field of view,
-  and publishes it. Proves the transport wiring works before any real
-  detection logic exists. Runs from a venv; see
-  [`experiment/README.md`](./experiment/README.md).
-- [`main.py`](./main.py) -- the real entrypoint. **Not functional yet**.
-- [`anomaly_detection/`](./anomaly_detection): `AnomalyDetector`, the class
-  `main.py` drives -- kept in its own package rather than inline in
-  `main.py`, closer to how a real deployable service is laid out.
-- [`docker/Dockerfile`](./docker/Dockerfile) -- builds this service's image.
-  [`docker-compose.yml`](./docker-compose.yml) runs `main.py`.
+```
+anomaly_detection
+├── anomaly_detection/      # detection algorithm (AnomalyDetector)
+├── transport/              # Zenoh transport package (ZenohTransport)
+├── docs/                   # transport guide and topic formats
+├── experiment/             # publishes fake anomalies to test the transport
+├── scripts/                # local zenohd, skeleton visualizer
+├── docker/
+│   └── Dockerfile
+├── main.py                 # entrypoint
+├── docker-compose.yml
+├── requirements.txt
+└── README.md
+```
 
+## Getting started
 
-### Run with Docker
+### 1. Zenoh router
 
-The compose file has no `zenohd` of its own -- anomaly detection normally
-runs on its own device, separate from wherever `mission_manager` (and its
-zenohd) actually is, so `ZENOH_ROUTER` needs to be that machine's real,
-LAN-reachable address:
+- **Real deployment**: connect to `mission_manager`'s Zenoh router.
+- **Local testing**: start a router with `scripts/test_zenohd.sh`. The
+  default `tcp/localhost:7447` connects to it.
+
+### 2. Running
+
+**Python venv**: fine if all your dependencies are Python packages.
 
 ```bash
-# the real entrypoint (main.py), from this directory
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+python3 main.py --args <your-args>
+```
+
+**Docker**: recommended if you need apt packages, C++, CUDA or TensorRT.
+Add them to [`docker/Dockerfile`](./docker/Dockerfile).
+
+```bash
 docker compose up --build
 ```
 
-The service runs with `network_mode: host` (verified live), so if
-`ZENOH_ROUTER` is left unset, the default (`tcp/localhost:7447`) reaches a
-router running on this same machine -- e.g. `scripts/test_zenohd.sh` -- the
-same way any non-Docker local process would. That default would silently
-never connect on a bridge-networked container instead (its "localhost" is
-the container itself, not the host); host networking is what makes the
-"same address whether local or containerized" story actually true here.
-It restarts unless stopped.
+Both options install the Python dependencies from
+[`requirements.txt`](./requirements.txt).
 
 ## Legacy: ROS 2 package
 
 > Everything below describes the original ROS 2 `lying_down_detection`
-> package. This repo no longer builds or runs on ROS 2 -- see "Current
-> structure" above for how things work now. The section is kept because
+> package. This repo no longer builds or runs on ROS 2 -- see "Structure"
+> above for how things work now. The section is kept because
 > [`lying_down_detection/rendering.py`](./anomaly_detection/lying_down_detection/rendering.py)'s
 > man-down heuristic (bbox width > height) is a useful reference for
 > whoever implements anomaly detection's real detection logic.

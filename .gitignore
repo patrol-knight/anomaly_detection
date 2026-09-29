@@ -1,9 +1,6 @@
-# ROS 2 build artifacts
-install/
-build/
-log/
 # Python artifacts
 __pycache__/
 *.pyc
+.venv/
 # System files
 .DS_Store

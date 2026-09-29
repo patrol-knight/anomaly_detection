@@ -1,0 +1,18 @@
+# Real anomaly-detection entrypoint (main.py). Anomaly detection normally
+# runs on its own device, separate from wherever mission_manager (and its
+# zenohd) actually is, so ZENOH_ROUTER needs to be that machine's real,
+# LAN-reachable address for a real deployment, e.g. tcp/192.168.1.10:7447.
+#
+# Usage (from repo root):
+#   ZENOH_ROUTER=tcp/192.168.1.10:7447 docker compose up --build
+
+services:
+  anomaly-detection:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    network_mode: host
+    environment:
+      - ZENOH_ROUTER=${ZENOH_ROUTER:-tcp/localhost:7447}
+    command: ["main.py"]
+    restart: unless-stopped

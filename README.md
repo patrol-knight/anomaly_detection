@@ -1,3 +1,63 @@
+# Anomaly Detection
+
+Standalone anomaly detection service. It subscribes to skeleton frames and
+publishes anomalies over Zenoh.
+
+## Structure
+
+```
+anomaly_detection
+├── anomaly_detection/      # detection algorithm (AnomalyDetector)
+├── transport/              # Zenoh transport package (ZenohTransport)
+├── docs/                   # transport guide and topic formats
+├── experiment/             # publishes fake anomalies to test the transport
+├── scripts/                # local zenohd, skeleton visualizer
+├── docker/
+│   └── Dockerfile
+├── main.py                 # entrypoint
+├── docker-compose.yml
+├── requirements.txt
+└── README.md
+```
+
+## Getting started
+
+### 1. Zenoh router
+
+- **Real deployment**: connect to `mission_manager`'s Zenoh router.
+- **Local testing**: start a router with `scripts/test_zenohd.sh`. The
+  default `tcp/localhost:7447` connects to it.
+
+### 2. Running
+
+**Python venv**: fine if all your dependencies are Python packages.
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+
+python3 main.py --args <your-args>
+```
+
+**Docker**: recommended if you need apt packages, C++, CUDA or TensorRT.
+Add them to [`docker/Dockerfile`](./docker/Dockerfile).
+
+```bash
+docker compose up --build
+```
+
+Both options install the Python dependencies from
+[`requirements.txt`](./requirements.txt).
+
+## Legacy: ROS 2 package
+
+> Everything below describes the original ROS 2 `lying_down_detection`
+> package. This repo no longer builds or runs on ROS 2 -- see "Structure"
+> above for how things work now. The section is kept because
+> [`lying_down_detection/rendering.py`](./anomaly_detection/lying_down_detection/rendering.py)'s
+> man-down heuristic (bbox width > height) is a useful reference for
+> whoever implements anomaly detection's real detection logic.
+
 # lying_down_detection
 
 ROS 2 package for detecting people who appear to be lying down from

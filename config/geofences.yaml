@@ -1,0 +1,11 @@
+# Restricted zones for the trespassing detector.
+# Polygon vertices are [x, y] in metres in the map/world frame (persons[].position).
+# While testing, the map origin is the camera origin: x forward, y left.
+restricted_zones:
+  zone_1:
+    frame_id: map
+    polygon:
+      - [1.0, -1.0]
+      - [3.0, -1.0]
+      - [3.0, 1.0]
+      - [1.0, 1.0]

@@ -95,3 +95,94 @@ In another terminal:
 This passes the same Zenoh skeleton stream through the Temporal Resampler and
 shows the normalized output. By default, the resampler outputs a 20 FPS
 source-time stream.
+
+## Rule-based Anomaly Detection
+
+The rule-based anomaly detection pipeline consumes the normalized skeleton stream
+produced by the Temporal Resampler and detects three classical anomalies:
+`lying_down`, `trespassing`, and `loitering`.
+
+Each detector evaluates recent skeleton history independently and publishes a
+confirmed anomaly over Zenoh only when a person transitions from an inactive
+state to an active anomaly state.
+
+### Detectors
+
+- **Lying Down**
+  - Evaluated at 5 Hz.
+  - Uses a 2-second history window.
+  - Requires at least 80% of valid observations to satisfy:
+    - bounding-box width / height > 1.2
+    - torso angle > 60° from vertical
+  - A person must have a full 2 seconds of history before an anomaly can be
+    confirmed.
+
+- **Trespassing**
+  - Evaluated at 5 Hz.
+  - Uses a 2-second history window.
+  - Requires at least 80% of valid map-frame `(x, y)` observations to lie inside
+    a configured geofence.
+  - Geofences are defined as 2D polygons in `config/geofences.yaml`.
+  - A person must have a full 2 seconds of history before an anomaly can be
+    confirmed.
+
+- **Loitering**
+  - Evaluated at 1 Hz.
+  - Uses a 30-second `(timestamp, x, y)` history.
+  - The first valid position in the current window is used as the anchor.
+  - At least 80% of valid samples must remain within a 2 m radius of the anchor.
+  - A full 30 seconds of history is required before an anomaly can be confirmed.
+
+Each detector maintains its own active-person state. An anomaly is published once
+when a person transitions from inactive to active and is not repeatedly published
+while the person remains active.
+
+### Running
+
+**1. Start a local Zenoh router** (anomaly detection repo)
+
+    ./scripts/test_zenohd.sh
+
+Keep this terminal open while testing.
+
+**2. Start the IoT stack and skeleton detection**
+
+IoT repo:
+
+    ./launch.sh up diagnose:=true
+
+Skeleton detection repo:
+
+    docker compose up
+
+Skeleton detection publishes `SkeletonFrame` on ROS 2. The IoT `zenoh_bridge`
+converts each person's position to map-frame `(x, y)` using the device pose and
+camera offset, then publishes the frame over Zenoh.
+
+**3. Start rule-based anomaly detection** (anomaly detection repo)
+
+    source .venv/bin/activate
+    python3 main.py
+
+`main.py` subscribes to the skeleton stream, runs the Temporal Resampler, and
+evaluates the lying-down, trespassing, and loitering detectors.
+
+Confirmed anomalies are published over Zenoh.
+
+**4. Start the anomaly visualizer** (anomaly detection repo)
+
+In another terminal:
+
+    source .venv/bin/activate
+    python -m scripts.anomaly_visualizer --device-id iot-01
+
+The anomaly visualizer prints anomaly messages received over Zenoh and displays a
+live top-down XY view showing:
+
+- configured geofence polygons
+- each detected person's current position and `person_id`
+- whether each person is inside or outside a geofence
+- recent published anomaly events
+
+This view is intended for local testing and makes it easier to compare a person's
+map-frame position with the configured geofence while verifying detector output.

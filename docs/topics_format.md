@@ -1,10 +1,12 @@
-# ROS2/Zenoh Topcis Format
+# ROS2/Zenoh Topics Format
 
-Two JSON formats to agree on:
+The JSON formats exchanged around Anomaly Detection:
 
 1. **Skeleton frame**: what the bridge node hands to Anomaly Detection
    (same shape gets dumped to a JSON file for offline testing).
-2. **Anomaly result**: what Anomaly Detection produces for the backend.
+2. **Anomaly state**: what Anomaly Detection publishes for the backend, and
+   **anomaly feedback**: what the backend sends back when the operator
+   resolves an anomaly.
 
 ```mermaid
 flowchart LR
@@ -14,9 +16,10 @@ flowchart LR
     BE["Backend"]
 
     SD -->|"ROS2 Topic"| BR
-    BR -->|"skeleton frame (§1)"| AD
-    AD -->|"anomaly result (§2)"| BE
-    SD -.->|"dump to JSON (§1)"| AD
+    BR -->|"skeleton frame"| AD
+    AD -->|"anomaly state"| BE
+    BE -->|"anomaly feedback"| AD
+    SD -.->|"dump to JSON"| AD
 ```
 
 ## 1. Skeleton Detection
@@ -46,7 +49,7 @@ In `PersonSkeleton.msg`:
 - `bbox` is the boundary box `[x, y, w, h]` of the person in image pixels. It is not clipped, so it can extend past the image edge.
 - `joints` is 17 COCO keypoints flattened into one array as consecutive `[x, y, confidence]` triples (51 floats).
 - `connections` is 19 joint-index pairs flattened the same way (38 ints), always the same fixed set per frame.
-- `position` is the person's 3D point in meters in the **camera colour optical frame** (`x` right, `y` down, `z` forward), not the world frame. All three are `NaN` when depth is unavailable for that person (no depth stream, no valid depth reading at the person's confident keypoints, or bbox fully outside the image). The person is still published in that case.
+- `position` is the person's 3D point in meters in the **camera colour optical frame** (`x` right, `y` down, `z` forward), not the map frame. All three are `NaN` when depth is unavailable for that person (no depth stream, no valid depth reading at the person's confident keypoints, or bbox fully outside the image). The person is still published in that case.
 - `depth` is the Euclidean camera-to-person distance in meters, `NaN` when unavailable.
 
 ### 1.2 JSON format
@@ -55,7 +58,7 @@ This is what the bridge node hands to Anomaly Detection (same shape read
 back from a dumped file for offline testing) — the ROS2 arrays above
 reshaped into nested per-joint/per-pair arrays, with `device_id` added.
 The bridge converts `position` from the camera optical frame into the
-world frame `[x, y]` using the camera mounting offset and the device pose.
+map frame `[x, y]` using the camera mounting offset and the device pose.
 Anomaly Detection uses `persons[].position` as the anomaly's `x`/`y`.
 
 ```json
@@ -86,47 +89,81 @@ Anomaly Detection uses `persons[].position` as the anomaly's `x`/`y`.
 | `persons[].bbox` | `[x, y, w, h]` in image pixels, always present |
 | `persons[].joints` | 17 `[x, y, confidence]` COCO keypoints |
 | `persons[].connections` | 19 `[i, j]` joint-index pairs (fixed, always the same) |
-| `persons[].position` | `[x, y]` world-frame location in meters, source of the anomaly's `x`/`y`. `[null, null]` when depth was unavailable for this person |
+| `persons[].position` | `[x, y]` map-frame location in meters, source of the anomaly's `x`/`y`. `[null, null]` when depth was unavailable for this person |
 
 This is the same shape either way — live over the bridge, or read back from
 a dumped JSON file for testing without a live pipeline running.
 
-## 2. Anomaly Result
+## 2. Anomalies
+
+```
+anomalies/{anomaly_id}/state      Anomaly Detection -> backend
+anomalies/{anomaly_id}/feedback   backend -> Anomaly Detection
+```
+
+Each key has exactly one writer.
+
+### 2.1 Anomaly state
+
+Published by Anomaly Detection. The first message for an `anomaly_id`
+creates the anomaly. Every later message with the same id refreshes it, and
+carries every field again.
 
 ```json
 {
-  "anomaly_id": "3f9a1c02",
-  "time": 1725000000.123,
+  "anomaly_id": "6f1c2a8e-3b4d-4e5f-9a0b-1c2d3e4f5a6b",
+  "types": ["lying_down", "loitering"],
   "x": 12.4,
   "y": -3.1,
-  "type": "lying_down",
-  "confidence": 0.87,
-  "device_id": "iot-01",
+  "frame_id": "map",
+  "confidence": 0.92,
+  "source_device_id": "iot-01",
+  "detected_at": 1759665600.123,
+  "updated_at": 1759665620.456,
+  "degrade_sec": 30.0
 }
 ```
 
 | Field | Meaning |
 |---|---|
-| `anomaly_id` | unique ID for this anomaly |
-| `time` | when detected |
-| `x`, `y` | where the anomaly in world frame |
-| `type` | anomaly category, e.g. `"lying_down"`, `trespassing`, or `loitering` |
-| `confidence` | score from 0 to 1 (for classical approach, it might be 1) |
-| `device_id` | which device's stream this came from |
+| `anomaly_id` | UUID4, the same for the whole event |
+| `types` | Non-empty list of `"lying_down"`, `"loitering"`, `"trespassing"`, no duplicates. One event with several types is **one** anomaly. Each refresh sends the full current list. |
+| `x`, `y` | Map-frame position in meters, finite (never `null` / `NaN`) |
+| `frame_id` | Always `"map"` |
+| `confidence` | 0 to 1 |
+| `source_device_id` | Device whose stream showed the event. Doesn't change on refresh. |
+| `detected_at` | Unix epoch seconds when the event started. Doesn't change on refresh. |
+| `updated_at` | Unix epoch seconds when this message was published |
+| `degrade_sec` | Grace period: how long the backend keeps the anomaly after this message if no refresh follows. Chosen by Anomaly Detection, > 0. |
 
-## 3. Open question: does an anomaly need to carry skeleton data?
+**Lifetime.** The backend keeps an anomaly until
 
-Two options — need to pick one:
+```
+expires_at = max(previous_expires_at, receive_time + degrade_sec)
+```
 
-- **Reference only**: anomaly carries `device_id` + `time`/`frame_index`
-  that points back at a skeleton frame, if anyone needs to look it up later.
-  Small payload, but the evidence isn't self-contained.
-- **Embed the packet**: anomaly carries the actual `persons[]` entry (or
-  full frame) that triggered it, e.g. as a `source_frame` field. Bigger
-  payload, but the anomaly is self-explanatory without a second lookup —
-  useful for the backend/operator UI showing *why* something was flagged.
+`receive_time` is when the backend receives the message, so device clock
+differences don't matter. Refreshes only ever extend the lifetime. There is
+no "end" message: when refreshes stop, the anomaly degrades on its own. An
+anomaly under investigation by a robot is never removed by expiry.
 
-To discuss with teammate: which of these do we need, and if reference-only,
-is `device_id` + `timestamp` enough to find the matching frame later, or do
-we need something we control (e.g. our own `frame_id`/`person_id` echoed
-back)?
+### 2.2 Anomaly feedback
+
+Published by the backend when the operator verifies or dismisses an anomaly.
+
+```json
+{
+  "anomaly_id": "6f1c2a8e-3b4d-4e5f-9a0b-1c2d3e4f5a6b",
+  "resolution": "true_positive",
+  "resolved_at": 1759666000.0
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `anomaly_id` | The resolved anomaly |
+| `resolution` | `"true_positive"` or `"false_positive"`.|
+| `resolved_at` | Unix epoch seconds |
+
+After a resolution, Anomaly Detection stops publishing that id. Delivery is
+best-effort, so the backend also ignores refreshes of resolved anomalies.

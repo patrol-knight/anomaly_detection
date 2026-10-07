@@ -103,7 +103,7 @@ class ZenohTransport(object):
             except Exception:
                 logger.exception("on_skeleton callback raised")
 
-        subscriber = session.declare_subscriber(keys.device_skeleton(device_id), _on_sample)
+        subscriber = session.declare_subscriber(keys.device_skeleton(device_id), _direct(_on_sample))
         self._subscribers.append(subscriber)
 
     def publish_anomaly(
@@ -164,7 +164,7 @@ class ZenohTransport(object):
             except Exception:
                 logger.exception("on_anomaly_resolved callback raised for %s", feedback["anomaly_id"])
 
-        subscriber = session.declare_subscriber(keys.anomaly_feedback("*"), _on_sample)
+        subscriber = session.declare_subscriber(keys.anomaly_feedback("*"), _direct(_on_sample))
         self._subscribers.append(subscriber)
 
 
@@ -178,3 +178,11 @@ def _decode(decoder: Callable[[bytes], dict], sample) -> dict | None:
     except ValueError as exc:
         logger.warning("Discarding malformed payload on %s: %s", sample.key_expr, exc)
         return None
+
+
+def _direct(on_sample: Callable) -> "zenoh.handlers.Callback":
+    # zenoh-python's default for a plain callable runs it on a non-daemon
+    # Python thread that only ends when the subscriber is undeclared, so a
+    # process that exits without close() (e.g. on an uncaught exception)
+    # hangs forever. Calling it directly on Zenoh's own thread avoids that.
+    return zenoh.handlers.Callback(on_sample, indirect=False)

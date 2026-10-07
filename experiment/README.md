@@ -37,11 +37,9 @@ Each simulated anomaly goes through these states:
 ```mermaid
 stateDiagram-v2
     [*] --> Refreshing: create
-    Refreshing --> Refreshing: refresh every degrade_sec / 3, or a random action
     Refreshing --> Degrading: stop action, or stop-after-sec reached
     Degrading --> [*]: degrade_sec after the last publish
     Refreshing --> [*]: resolved on mission_manager
-    Refreshing --> Refreshing: resolved, with ignore-resolve
 ```
 
 | Arg | Default | Meaning |

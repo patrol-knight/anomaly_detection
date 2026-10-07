@@ -1,258 +1,251 @@
 # Using `ZenohTransport` for Anomaly Detection
 
-This guide is for whoever implements the detection logic. It covers how to
-receive skeleton frames and publish anomalies through
-[`ZenohTransport`](../transport/client.py), and how to plug your detector
-into [`main.py`](../main.py). You never need to `import zenoh` yourself. `ZenohTransport` owns the session,
-the key expressions and the protocol encoding, so your code only works with interface and operates plain Python dicts.
+[`ZenohTransport`](../transport/client.py) lets anomaly detection receive
+skeleton frames and exchange anomalies with `mission_manager` over Zenoh. You
+never need to `import zenoh` yourself. The transport owns the session, the
+key expressions and the wire encoding, and your code only passes and receives
+plain Python values.
+
+```mermaid
+flowchart LR
+    BR["IoT zenoh_bridge"]
+    subgraph AD["anomaly_detection"]
+        T["ZenohTransport"]
+        D["Detector/Tracker"]
+    end
+    MM["mission_manager"]
+
+    BR -->|"devices/{device_id}/skeleton"| T
+    T -->|"skeletons"| D
+    D -->|"publish anomaly"| T
+    T -->|"anomalies/{anomaly_id}/state"| MM
+    MM -->|"anomalies/{anomaly_id}/feedback"| T
+    T -->|"resolved anomaly"| D
+```
 
 ## 1. Connecting
 
 ```python
 from transport import ZenohTransport
 
-transport = ZenohTransport(router="tcp/[zenoh-router-ip:port]")
-transport.connect()      # blocks and retries every second until the router is reachable
+transport = ZenohTransport(router="tcp/192.168.1.10:7447")
+transport.connect()      # blocks and retries until the router is reachable
 ...
 transport.close()        # undeclares subscribers and closes the session
 ```
 
-It also works as a context manager, which calls `connect()` and `close()`
-for you:
+It also works as a context manager:
 
 ```python
 with ZenohTransport(router="tcp/localhost:7447") as transport:
     ...
 ```
 
-| Constructor arg | Default | Meaning |
+| Constructor | Default | Meaning |
 |---|---|---|
-| `router` | `tcp/localhost:7447` | Zenoh router (`zenohd`) endpoint to connect to |
-| `mode` | `client` | Zenoh session mode, which you normally leave as is |
-| `max_queue` | `128` | Size of the subscriber's ring buffer. When it is full, the oldest frames are dropped, so a slow detector processes recent frames instead of falling further behind |
+| `router` | `tcp/localhost:7447` | Zenoh router (`zenohd`) endpoint |
+| `mode` | `client` | Zenoh session mode, normally left as is |
+| `max_queue` | `128` | Ring buffer size for `subscribe_skeletons()` |
 
-Calling `subscribe_skeletons()` or `publish_anomaly()` before `connect()`
-raises `RuntimeError`.
+Every other method raises `RuntimeError` if called before `connect()`.
 
-## 2. Subscribing to skeleton frames
+## 2. Receiving skeleton frames
 
-```python
-frames = transport.subscribe_skeletons()          # all devices: devices/*/skeleton
-frames = transport.subscribe_skeletons("iot-01")  # one device only
-
-for frame in frames:                              # blocks, yields one dict per frame
-    print(frame["device_id"], len(frame["persons"]))
-```
-
-`subscribe_skeletons()` returns a **blocking generator**. Iterating it waits
-for the next frame, so the `for` loop keeps the process alive on its own.
-Payloads that are not valid JSON are logged and skipped, so they never reach
-your code. Each `frame` is a dict in the skeleton frame format from
-[`topics_format.md`](./topics_format.md#12-json-format):
-
-```json
-{
-  "device_id": "iot-01",
-  "timestamp": 1725000000.123,
-  "frame_index": 42,
-  "persons": [
-    {
-      "person_id": 0,
-      "score": 0.91,
-      "bbox": [120.0, 80.0, 60.0, 140.0],
-      "joints": [[130.2, 95.1, 0.93], "... 17 coco keypoints [x, y, conf]"],
-      "connections": [[15, 13], "... 19 joint-index pairs"],
-      "position": [0.0, 0.0]
-    }
-  ]
-}
-```
-
-A few points to keep in mind:
-
-- `bbox` and `joints` are in **image pixels**. `position` is the person's
-  **map-frame** location, and it is what you should report as the
-  anomaly's position `(x, y)`. The IoT `zenoh_bridge` computes it: it takes
-  the depth-based camera position from skeleton detection and transforms it
-  into the map frame using the camera mounting offset and the device's live
-  pose.
-- `connections` is always the same fixed COCO skeleton.
-
-## 3. Publishing an anomaly
+Two ways to receive the same frames. Pick whichever fits your threading.
 
 ```python
-payload = transport.publish_anomaly(
-    x, y,                          # map-frame position
-    "lying_down",                  # anomaly type
-    0.87,                          # confidence 0..1, optional
-    source_device_id="iot-01",     # frame["device_id"]
+# Pull: a blocking generator, simplest for a single main loop
+for frame in transport.subscribe_skeletons():          # "*" = every device
+    ...
+
+# Push: a callback, for your own threads and queues
+transport.on_skeleton(callback, device_id="*")          # callback(frame: dict)
+```
+
+| | `subscribe_skeletons()` | `on_skeleton()` |
+|---|---|---|
+| Runs on | Your thread, as you iterate | Zenoh's thread |
+| Buffering | Ring of `max_queue` frames shared by all subscribed devices. When full, the oldest are dropped | None: every frame reaches your callback |
+| Good for | A main loop that processes frames one at a time | Per-device queues and workers |
+
+- `device_id="*"` receives every device, including ones that come online
+  later. Pass a specific id (e.g. `"iot-01"`) for one device only.
+- Each `frame` is a dict. Malformed
+  payloads are logged and dropped before they reach you.
+- `on_skeleton()` callbacks must be quick (e.g. hand the frame to your own
+  queue): a slow callback delays every other message on the session.
+
+## 3. Publishing anomalies
+
+```python
+from transport import new_anomaly_id
+
+anomaly_id = new_anomaly_id()                 # once, when your detector decides a new event started
+
+transport.publish_anomaly(
+    anomaly_id=anomaly_id,
+    detected_at=1759665600.123,               # when the event started, unix seconds
+    source_device_id="iot-01",
+    types=["lying_down", "loitering"],
+    x=12.4,
+    y=-3.1,
+    confidence=0.92,
+    degrade_sec=30.0,
 )
-print(payload["anomaly_id"])       # e.g. "anomaly-3f9a1c02"
 ```
 
-The call publishes to `anomalies/{anomaly_id}/state` and returns the exact
-dict it sent:
+The **first** publish of an `anomaly_id` creates the anomaly. Every later publish with the same id **refreshes** it. Both
+use the same call, and every field is required each time. `updated_at` is
+added for you in transport. The call returns the payload it sent. A value that breaks the contract raises `ValueError` naming the field. A
+missing or misspelled argument raises `TypeError`.
 
-| Field | Value |
-|---|---|
-| `anomaly_id` | Auto-generated as `anomaly-xxxxxxxx` |
-| `x`, `y` | Position that from skeleton detection or a representative of a region |
-| `frame_id` | `"map"` by default |
-| `type` | The anomaly type, e.g. `"lying_down"`, `"trespassing"`, or `"loitering"` |
-| `detected_at`, `updated_at` | ISO 8601 UTC timestamp at publish time |
-| `source_device_id` | Which device's stream triggered it |
-| `description` | Optional free text |
-| `confidence` | Optional, from 0 to 1 |
+### Lifetime rules
 
-This is the contract `mission_manager`'s `ZenohGateway` reads. If you need a
-new field, add it in `publish_anomaly()` and coordinate the change with
-`mission_manager`. Don't publish your own payloads next to it.
+```mermaid
+sequenceDiagram
+    participant D as detector
+    participant M as mission_manager
 
-## 4. Writing your detector
-
-Put your logic in
-[`anomaly_detection/detector.py`](../anomaly_detection/detector.py).
-`main.py` only needs `AnomalyDetector.detect(frame)`:
-
-- **Input**: one skeleton frame dict
-- **Output**: `None` when nothing is anomalous, otherwise a finding dict with
-  these keys:
-
-```python
-{
-    "x": float,                 # map-frame x
-    "y": float,                 # map-frame y
-    "confidence": float | None, # 0..1
-    "source_device_id": str,    # frame["device_id"]
-}
+    Note left of D: event starts
+    D->>M: publish_anomaly (new id, degrade_sec=30)
+    Note right of M: shown in the UI, expires in 30 s
+    loop while the event lasts
+        D->>M: publish_anomaly (same id, every field)
+        Note right of M: expiry pushed back
+    end
+    Note left of D: event ends: stop refreshing
+    Note right of M: removed after expiry
 ```
 
-Here is a minimal example that uses the old ROS heuristic ("bbox wider than
-tall means lying down", from
-[`lying_down_detection/rendering.py`](../anomaly_detection/lying_down_detection/rendering.py)):
+`mission_manager` keeps each anomaly until expire time. A refresh can only extend
+the lifetime, never shorten it, and there is no "end" message. That gives you
+four rules:
+
+1. **Refresh while the event lasts.** Publish again before `degrade_sec`
+   runs out. Don't publish on every frame.
+2. **Time refreshes with the wall clock** (`time.time()`), not with frame
+   timestamps. `mission_manager` counts the grace period from when it
+   *receives* a message.
+3. **To end an event, stop refreshing.** It disappears after `degrade_sec`.
+   If it comes back after that, it's a new event, use a new id.
+4. **Never publish a resolved anomaly again** (see the next section).
+
+## 4. Receiving resolutions
+
+When the operator verifies or dismisses an anomaly on `mission_manager`,
+your callback receives a dict:
 
 ```python
-class AnomalyDetector(object):
-    def detect(self, frame: dict) -> dict | None:
-        for person in frame.get("persons", []):
-            _, _, width, height = person["bbox"]
-            if width <= height:
-                continue
-            
-            x, y = person["position"]
-            
-            return {
-                "x": x,
-                "y": y,
-                "confidence": person.get("score"),
-                "source_device_id": frame.get("device_id"),
-            }
-        
-        return None
+transport.on_anomaly_resolved(callback)       # callback(feedback: dict)
+
+{"anomaly_id": "6f1c2a8e-...", "resolution": "true_positive", "resolved_at": 1759666000.0}
 ```
 
-> This example only shows the input and output formats. Don't ship it as it
-> is. It runs on every frame, and `publish_anomaly()` creates a new
-> `anomaly_id` on every call. One person lying on the floor for a minute
-> would therefore flood `mission_manager` with hundreds of separate anomalies.
-> A real detector should filter and group before it reports anything:
->
-> - **Filter over time.** Raise an anomaly only after the condition holds
->   steadily, e.g. for most frames over the last few seconds. A single frame
->   is not enough, because a bbox can briefly look wide while someone bends
->   down or when a detection is noisy.
-> - **Group into one anomaly.** Findings that belong to the same event should
->   become one anomaly. `person_id` is a per-device tracker ID, so use it to
->   group within one device. Across devices, group by map-frame distance:
->   two cameras watching the same area can see the same person under
->   different `person_id`s.
-> - **Report once, then cool down.** After an anomaly is raised, ignore
->   later findings in the same group. Forget the group once the condition
->   clears, so the next occurrence can be reported again. Don't republish
->   with the same `anomaly_id=` to "update" it: `mission_manager` replaces
->   the whole stored anomaly, which resets its status back to `detected`
->   while a robot is already on its way.
->
-> The detector is a normal object that lives for the whole process, so keep
-> this state in `__init__`. You can also add sub-modules inside the
-> `anomaly_detection/` package.
+```mermaid
+sequenceDiagram
+    participant D as Your detector
+    participant M as mission_manager
+    participant O as Operator
 
-## 5. Wiring it into `main.py`
+    D->>M: publish_anomaly (id A)
+    O->>M: verify / dismiss A
+    M->>D: on_anomaly_resolved (feedback for A)
+    Note left of D: add A to resolved_ids, keep tracking the event
+    D--xM: never publish A again
+```
 
-[`main.py`](../main.py) already connects the transport and builds
-`AnomalyDetector()`. Its detection loop is commented out until `detect()`
-exists. Once your detector works:
+- After a resolution, **stop publishing that id, but keep tracking the
+  event** until it really ends. If you forget it right away, the next frame
+  looks like a new event and the operator sees the same thing again.
+- The simplest way: add the id to a set, and skip publishing any id in it.
+  `set.add()` and `in` are atomic, so the set needs no lock even though the
+  callback runs on Zenoh's thread. Remove the id when the event ends, so the
+  set doesn't grow forever.
 
-1. Uncomment the `subscribe_skeletons()` / `detect()` / `publish_anomaly()`
-   loop.
-2. Delete the `while True: time.sleep(1.0)` placeholder below it.
-3. If your detector reports more than lying down, return the type in the
-   finding (e.g. `"type": "loitering"`) and pass `finding["type"]` instead of
-   the hardcoded `"lying_down"`.
+  ```python
+  resolved_ids = set()
+  transport.on_anomaly_resolved(lambda feedback: resolved_ids.add(feedback["anomaly_id"]))
+  ```
 
-The finished loop looks like this:
+- The callback runs on Zenoh's thread: keep it short. If it needs to do more
+  than that, hand the feedback to your main loop through a `queue.Queue`.
+- Delivery is best-effort: a resolution sent while your process is down is
+  lost. `mission_manager` ignores refreshes of resolved anomalies, so this
+  is safe.
+
+## 5. Threading
+
+- `publish_anomaly()` can be called from any thread.
+- Callbacks (`on_skeleton`, `on_anomaly_resolved`) run on Zenoh's threads.
+  An exception raised in a callback is logged and doesn't stop later
+  messages.
+- Anything a callback shares with your other threads needs a lock or a
+  queue.
+
+
+## 6. Examples
+
+### 6.1 A single main loop
+
+[`transport/example.py`](../transport/example.py) is a complete, runnable
+version of this. The rule (bbox wider than tall) is only a placeholder; the
+point is the event bookkeeping around `publish_anomaly()`.
 
 ```python
+REFRESH_SEC = DEGRADE_SEC / 3
+
+resolved_ids = set()
+transport.on_anomaly_resolved(lambda feedback: resolved_ids.add(feedback["anomaly_id"]))
+events = {}                                       # (device_id, person_id) -> Event
+
 for frame in transport.subscribe_skeletons():
-    
-    finding = detector.detect(frame)
-    if finding is None:
-        continue
-    
-    payload = transport.publish_anomaly(
-        finding["x"],
-        finding["y"],
-        "lying_down",
-        finding["confidence"],
-        source_device_id=finding["source_device_id"],
-    )
-    print(f"[main] published {payload['anomaly_id']} from {finding['source_device_id']}")
+    now = time.time()
+
+    for person in frame["persons"]:
+        if not is_anomalous(person):
+            continue
+        key = (frame["device_id"], person["person_id"])
+        event = events.get(key)
+        if event is None:                         # a new event: the detector creates the id
+            event = events[key] = Event(anomaly_id=new_anomaly_id(), started_at=frame["timestamp"], ...)
+        event.update(person, seen_at=now)
+
+        if event.anomaly_id in resolved_ids:      # resolved: keep tracking, never publish again
+            continue
+        if now - event.last_published_at >= REFRESH_SEC:
+            transport.publish_anomaly(
+                anomaly_id=event.anomaly_id,
+                detected_at=event.started_at,
+                source_device_id=frame["device_id"],
+                types=event.types,
+                x=event.x,
+                y=event.y,
+                confidence=event.confidence,
+                degrade_sec=DEGRADE_SEC,
+            )
+            event.last_published_at = now
+
+    forget_events_not_seen_for(events, LOST_SEC, now)   # ended: stop refreshing, drop its id from resolved_ids
 ```
 
-This loop is just a simple example, and you can restructure it however
-your detector needs. It handles every device's frames one at a time,
-through one subscriber that shares one buffer (`max_queue`). That's fine for
-a light heuristic. If `detect()` gets heavy, e.g. running a model on every
-frame, a busy device can push other devices' frames out before they're
-processed. You can, for example:
+### 6.2 Per-device workers
 
-- keep a queue per device (e.g. `collections.deque(maxlen=N)` keyed by
-  `device_id`) and let a worker drain them, or
-- run one thread per device, each with its own
-  `transport.subscribe_skeletons(device_id)`, so each gets its own buffer.
+With one shared `subscribe_skeletons()` buffer, a busy device can push
+another device's frames out. To isolate devices, give each one its own queue
+and worker:
 
-If you use threads, lock any state shared across devices (such as grouping
-one person seen by two cameras), and join the worker threads so `main.py`
-doesn't exit.
+```python
+queues = defaultdict(lambda: queue.Queue(maxsize=64))
 
-## 6. Running and testing
+def on_frame(frame):                              # Zenoh thread: just enqueue
+    q = queues[frame["device_id"]]
+    if q.full():
+        q.get_nowait()                            # drop the oldest frame of this device only
+    q.put_nowait(frame)
+    start_worker_once(frame["device_id"])         # your worker drains queues[device_id]
 
-Every command below runs from the repo root. See the
-[README](../README.md#getting-started) for setting up the venv or Docker.
-
-**Against the real system.** Point `ZENOH_ROUTER` at the machine running
-`mission_manager`'s `zenohd`:
-
-```bash
-python3 main.py --zenoh-router tcp/192.168.1.10:7447
+transport.on_skeleton(on_frame)
 ```
 
-**Locally, on one machine.** Start a throwaway router, then run anything
-against the default `tcp/localhost:7447`:
-
-```bash
-# terminal 1: standalone zenohd in Docker
-scripts/test_zenohd.sh
-
-# terminal 2: your service
-python3 main.py
-```
-
-**Checking the input.** To see what skeletons are arriving from a device,
-open the live viewer:
-
-```bash
-python3 -m scripts.skeleton_visualizer --device-id iot-01
-```
-
-
+Workers can call `publish_anomaly()` directly. Lock any state they share,
+such as events seen by more than one camera.

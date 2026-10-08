@@ -1,5 +1,29 @@
 # Rule-Based Anomaly Detection
 
+```mermaid
+flowchart LR
+    A["Normalized Frame<br/>from TemporalResampler<br/>20 FPS source-time grid"]
+    B["Shared History<br/>RawTemporalBuffer<br/>Retention = 2.0 s<br/>per device"]
+    L["LyingDownDetector @ 5 Hz<br/>Window = 2.0 s<br/>Vote: w/h > 1.2 AND torso > 60°"]
+    T["TrespassingDetector @ 5 Hz<br/>Window = 2.0 s<br/>Vote: position inside any polygon"]
+    M["LoiteringDetector @ 1 Hz<br/>1 Hz XY samples, 30 s<br/>Vote: within 2.0 m of anchor"]
+    R{"Vote ratio<br/>>= 0.80?"}
+    S["detector.active<br/>person_id -> AnomalyEvent<br/>set / refresh if yes<br/>clear if no"]
+    G["AnomalyRegistry.sync<br/>merge per (device_id, person_id)<br/>one UUID, sorted types"]
+    P["Publish<br/>anomalies/{anomaly_id}/state<br/>immediately when new,<br/>then every 1 s"]
+
+    A --> B
+    B --> L
+    B --> T
+    B --> M
+    L --> R
+    T --> R
+    M --> R
+    R --> S
+    S --> G
+    G --> P
+```
+
 ## 1. Overview
 
 Anomaly detection currently runs three rule-based detectors per IoT device:

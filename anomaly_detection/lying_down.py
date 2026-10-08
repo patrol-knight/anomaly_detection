@@ -2,7 +2,7 @@ import math
 
 from temporal.frames import to_ns
 
-from .common import forget_stale, make_event, tracks_by_person, update_active, vote_ratio
+from .common import AnomalyEvent, forget_stale, make_event, tracks_by_person, update_active, vote_ratio
 
 # Algorithm hyperparameters. Not user-facing config.
 EVAL_HZ = 5.0
@@ -46,7 +46,7 @@ def is_lying(person) -> bool | None:
 class LyingDownDetector(object):
     def __init__(self, device_id: str) -> None:
         self.device_id = device_id
-        self.active_person_ids: set[int] = set()
+        self.active: dict[int, AnomalyEvent] = {}  # person_id -> latest active observation
         self._first_seen_ns: dict[int, int] = {}
         self._last_seen_ns: dict[int, int] = {}
 
@@ -60,11 +60,12 @@ class LyingDownDetector(object):
             ratio = vote_ratio(track, is_lying)
             if ratio is None:
                 continue  # No valid observation: keep the current state.
-            if update_active(self.active_person_ids, person_id, ratio >= RATIO_THRESHOLD):
-                ts_ns, person = track[-1]
-                events.append(make_event(ANOMALY_TYPE, self.device_id, person_id, ts_ns, person.position, ratio))
+            ts_ns, person = track[-1]
+            event = make_event(ANOMALY_TYPE, self.device_id, person_id, ts_ns, person.position, ratio)
+            if update_active(self.active, person_id, event if ratio >= RATIO_THRESHOLD else None):
+                events.append(event)
 
         for person_id in forget_stale(self._last_seen_ns, now_ns):
-            self.active_person_ids.discard(person_id)
+            self.active.pop(person_id, None)
             self._first_seen_ns.pop(person_id, None)
         return events

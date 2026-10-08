@@ -3,7 +3,7 @@ from collections import deque
 
 from temporal.frames import to_ns
 
-from .common import forget_stale, make_event, tracks_by_person, update_active
+from .common import AnomalyEvent, forget_stale, make_event, tracks_by_person, update_active
 
 # Algorithm hyperparameters. Not user-facing config.
 EVAL_HZ = 1.0
@@ -21,7 +21,7 @@ class LoiteringDetector(object):
 
     def __init__(self, device_id: str) -> None:
         self.device_id = device_id
-        self.active_person_ids: set[int] = set()
+        self.active: dict[int, AnomalyEvent] = {}  # person_id -> latest active observation
         self._samples: dict[int, deque] = {}
         self._first_seen_ns: dict[int, int] = {}
         self._last_seen_ns: dict[int, int] = {}
@@ -36,7 +36,7 @@ class LoiteringDetector(object):
             self._last_seen_ns[person_id] = ts_ns
 
     def _forget(self, person_id: int) -> None:
-        self.active_person_ids.discard(person_id)
+        self.active.pop(person_id, None)
         self._samples.pop(person_id, None)
         self._first_seen_ns.pop(person_id, None)
 
@@ -55,7 +55,8 @@ class LoiteringDetector(object):
                 continue
             _, anchor_x, anchor_y = samples[0]
             ratio = sum(math.dist((x, y), (anchor_x, anchor_y)) <= RADIUS_M for _, x, y in samples) / len(samples)
-            if update_active(self.active_person_ids, person_id, ratio >= RATIO_THRESHOLD):
-                ts_ns, x, y = samples[-1]
-                events.append(make_event(ANOMALY_TYPE, self.device_id, person_id, ts_ns, (x, y), ratio))
+            ts_ns, x, y = samples[-1]
+            event = make_event(ANOMALY_TYPE, self.device_id, person_id, ts_ns, (x, y), ratio)
+            if update_active(self.active, person_id, event if ratio >= RATIO_THRESHOLD else None):
+                events.append(event)
         return events

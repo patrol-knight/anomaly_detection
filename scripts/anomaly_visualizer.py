@@ -3,7 +3,9 @@
 
 Subscribes to the raw devices/{device_id}/skeleton stream (the one
 scripts.skeleton_visualizer shows, before the Temporal Resampler) and to every
-anomalies/{anomaly_id}/state message, and prints each anomaly as it arrives.
+anomalies/{anomaly_id}/state message, and prints each anomaly when it first
+arrives or its types change (1 Hz refreshes are not printed). A marker stays
+until the anomaly would expire on mission_manager (its degrade_sec).
 The window plots each person's latest valid map-frame position against the
 config/geofences.yaml zones, marked inside/outside with the trespassing
 detector's own point_in_polygon. Display state only; detectors are untouched.
@@ -51,8 +53,8 @@ FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 # Contract fields from ZenohTransport.publish_anomaly, printed in this order; extras follow.
 ANOMALY_FIELDS = (
-    "type", "confidence", "x", "y", "source_device_id", "anomaly_id",
-    "status", "frame_id", "detected_at", "updated_at", "description",
+    "types", "confidence", "x", "y", "source_device_id", "anomaly_id",
+    "frame_id", "detected_at", "updated_at", "degrade_sec",
 )
 
 
@@ -102,12 +104,11 @@ def print_anomaly(key: str, payload: dict) -> None:
 class VisualizerState(object):
     """Latest valid XY per (device_id, person_id) and recent anomalies, written by the subscriber threads."""
 
-    def __init__(self, stale_sec: float, anomaly_sec: float) -> None:
+    def __init__(self, stale_sec: float) -> None:
         self.stale_sec = stale_sec
-        self.anomaly_sec = anomaly_sec
         self._lock = threading.Lock()
         self._persons: dict[tuple[str, int], tuple[float, float, float]] = {}  # -> (x, y, received_at)
-        self._anomalies: dict[str, tuple[dict, float]] = {}                     # zenoh key -> (payload, received_at)
+        self._anomalies: dict[str, tuple[dict, float]] = {}                     # zenoh key -> (payload, expires_at)
         self._last_frame: tuple[str, int, int, int, float] | None = None       # (device, index, persons, valid, at)
 
     def consume_skeletons(self, frames) -> None:
@@ -126,9 +127,14 @@ class VisualizerState(object):
                 self._last_frame = (device_id, raw_frame.get("frame_index"), len(frame.persons), len(valid), now)
 
     def on_anomaly(self, key: str, payload: dict) -> None:
-        print_anomaly(key, payload)
+        degrade_sec = payload.get("degrade_sec")
+        degrade_sec = degrade_sec if is_finite(degrade_sec) else 0.0
         with self._lock:
-            self._anomalies[key] = (payload, time.monotonic())
+            previous, expires_at = self._anomalies.get(key, (None, 0.0))
+            # Same rule as mission_manager: a refresh only ever extends the lifetime.
+            self._anomalies[key] = (payload, max(expires_at, time.monotonic() + degrade_sec))
+        if previous is None or previous.get("types") != payload.get("types"):
+            print_anomaly(key, payload)
 
     def on_anomaly_delete(self, key: str) -> None:
         print(f"[anomaly-visualizer] {datetime.now().strftime('%H:%M:%S.%f')[:-3]} {key}  DELETE", flush=True)
@@ -141,12 +147,12 @@ class VisualizerState(object):
         with self._lock:
             for k in [k for k, (_, _, at) in self._persons.items() if now - at > self.stale_sec]:
                 del self._persons[k]
-            for k in [k for k, (_, at) in self._anomalies.items() if now - at > self.anomaly_sec]:
+            for k in [k for k, (_, expires_at) in self._anomalies.items() if now > expires_at]:
                 del self._anomalies[k]
             last = self._last_frame
             return {
                 "persons": [(d, pid, x, y, now - at) for (d, pid), (x, y, at) in sorted(self._persons.items())],
-                "anomalies": [(payload, now - at) for payload, at in self._anomalies.values()],
+                "anomalies": [(payload, expires_at - now) for payload, expires_at in self._anomalies.values()],
                 "last_frame": None if last is None else (*last[:4], now - last[4]),
             }
 
@@ -255,8 +261,8 @@ def draw_geofences(canvas, view: View, zones: dict) -> None:
         put_text(canvas, f"geofence {zone_id}", (bottom_left[0] + 2, bottom_left[1] + 18))
 
 
-def draw_legend(canvas, anomaly_sec: float) -> None:
-    entries = ["inside geofence", "outside geofence", f"anomaly (last {anomaly_sec:g}s)", "geofence"]
+def draw_legend(canvas) -> None:
+    entries = ["inside geofence", "outside geofence", "anomaly (until degrade_sec)", "geofence"]
     width = 30 + max(cv2.getTextSize(e, FONT, 0.45, 1)[0][0] for e in entries) + 10
     x0, y0 = WIDTH - MARGIN_RIGHT - width - 8, MARGIN_TOP + 8
     cv2.rectangle(canvas, (x0, y0), (x0 + width, y0 + 8 + 22 * len(entries)), SURFACE, -1)
@@ -288,15 +294,13 @@ def render(snapshot: dict, zones: dict, args) -> np.ndarray:
     draw_axes(canvas, view)
     draw_geofences(canvas, view, zones)
 
-    for payload, age in anomalies:
+    for payload, remaining in anomalies:
         centre = view.px(payload["x"], payload["y"])
         draw_anomaly_marker(canvas, centre)
-        label = f"{payload.get('type')}"
+        label = "+".join(payload.get("types") or [])
         if is_finite(payload.get("confidence")):
             label += f" {payload['confidence']:.2f}"
-        if payload.get("status") not in (None, "detected"):
-            label += f" [{payload['status']}]"
-        put_label(canvas, f"{label}  {age:.0f}s ago", centre, 28, ANOMALY)
+        put_label(canvas, f"{label}  expires in {remaining:.0f}s", centre, 28, ANOMALY)
 
     for device_id, person_id, x, y, age in snapshot["persons"]:
         inside_zones = [zone_id for zone_id, polygon in zones.items() if point_in_polygon(x, y, polygon)]
@@ -309,7 +313,7 @@ def render(snapshot: dict, zones: dict, args) -> np.ndarray:
             label += f"  {age:.1f}s old"
         put_label(canvas, label, centre, -6)
 
-    draw_legend(canvas, args.anomaly_sec)
+    draw_legend(canvas)
 
     source = keys.device_skeleton(args.device_id or "*")
     put_text(canvas, f"raw skeletons {source} + {keys.anomaly_state('*')}   map frame, x right / y up", (10, 20), INK, 0.5)
@@ -332,11 +336,10 @@ def main() -> None:
     parser.add_argument("--zenoh-router", default=os.environ.get("ZENOH_ROUTER", "tcp/localhost:7447"))
     parser.add_argument("--geofence-config", default=DEFAULT_GEOFENCE_CONFIG)
     parser.add_argument("--stale-sec", type=float, default=3.0, help="Drop a person after this long without a valid position")
-    parser.add_argument("--anomaly-sec", type=float, default=8.0, help="Keep anomaly markers on the plot this long")
     args = parser.parse_args()
 
     zones = parse_restricted_zones(load_config(args.geofence_config))
-    state = VisualizerState(args.stale_sec, args.anomaly_sec)
+    state = VisualizerState(args.stale_sec)
     window = f"anomalies: {args.device_id or 'all devices'}"
     transport = AnomalyTransport(router=args.zenoh_router)
     try:

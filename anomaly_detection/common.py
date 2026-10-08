@@ -11,6 +11,8 @@ STALE_NS = to_ns(STALE_SEC)
 
 @dataclass(frozen=True)
 class AnomalyEvent:
+    """One detector's latest observation of one active anomaly type for one person."""
+
     anomaly_type: str
     device_id: str
     person_id: int
@@ -39,15 +41,15 @@ def vote_ratio(track: list, vote) -> float | None:
     return sum(votes) / len(votes) if votes else None
 
 
-def update_active(active_person_ids: set, person_id: int, is_active: bool) -> bool:
-    """Debounce: True only on an inactive -> active transition."""
-    if not is_active:
-        active_person_ids.discard(person_id)
+def update_active(active: dict, person_id: int, event: AnomalyEvent | None) -> bool:
+    """active[person_id] holds the latest observation while active; event=None means inactive.
+    Debounce: True only on an inactive -> active transition."""
+    if event is None:
+        active.pop(person_id, None)
         return False
-    if person_id in active_person_ids:
-        return False
-    active_person_ids.add(person_id)
-    return True
+    was_active = person_id in active
+    active[person_id] = event
+    return not was_active
 
 
 def forget_stale(last_seen_ns: dict, now_ns: int) -> list:

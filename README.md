@@ -7,7 +7,7 @@ publishes anomalies over Zenoh.
 
 ```
 anomaly_detection
-├── anomaly_detection/      # detection algorithm (AnomalyDetector)
+├── anomaly_detection/      # rule-based detectors and the active-anomaly registry
 ├── transport/              # Zenoh transport package (ZenohTransport)
 ├── docs/                   # transport guide and topic formats
 ├── experiment/             # publishes fake anomalies to test the transport
@@ -102,9 +102,9 @@ The rule-based anomaly detection pipeline consumes the normalized skeleton strea
 produced by the Temporal Resampler and detects three classical anomalies:
 `lying_down`, `trespassing`, and `loitering`.
 
-Each detector evaluates recent skeleton history independently and publishes a
-confirmed anomaly over Zenoh only when a person transitions from an inactive
-state to an active anomaly state.
+Each detector evaluates recent skeleton history independently and decides
+whether its anomaly type is currently active for each person. Active types of
+the same person are merged into one anomaly and published over Zenoh.
 
 ### Detectors
 
@@ -133,9 +133,30 @@ state to an active anomaly state.
   - At least 80% of valid samples must remain within a 2 m radius of the anchor.
   - A full 30 seconds of history is required before an anomaly can be confirmed.
 
-Each detector maintains its own active-person state. An anomaly is published once
-when a person transitions from inactive to active and is not repeatedly published
-while the person remains active.
+### Publishing
+
+`anomaly_detection/registry.py` keeps one active anomaly per
+`(device_id, person_id)` with a stable UUID, while the detectors keep only
+their own per-type state:
+
+- A person's first active type creates the anomaly and publishes it right away
+  (`detected_at` is host wall-clock time). Further types join the same anomaly,
+  e.g. `types = ["lying_down", "trespassing"]`; `confidence` is the highest
+  per-type confidence and `x`/`y` come from the newest observation.
+- Every unresolved active anomaly is refreshed at 1 Hz (wall clock). When no
+  type is active any more, refreshes stop and `mission_manager` drops it after
+  `degrade_sec`. If the person becomes anomalous again later, it is a new UUID.
+- `degrade_sec` maps each type's confidence linearly over 0.80-1.00 onto
+  loitering 3-4 s, trespassing 5-10 s, lying_down 15-30 s; a merged anomaly
+  uses the longest.
+- An anomaly the operator resolves is never published again, but stays tracked
+  (including newly added types) until all its types end, so it is not raised
+  again under a new UUID.
+- A device with no skeleton frames for 5 s has its anomalies and detector
+  state dropped; if it comes back, detection starts from scratch.
+
+See [`docs/zenoh_transport.md`](./docs/zenoh_transport.md) for the transport
+contract.
 
 ### Running
 
@@ -167,7 +188,7 @@ camera offset, then publishes the frame over Zenoh.
 `main.py` subscribes to the skeleton stream, runs the Temporal Resampler, and
 evaluates the lying-down, trespassing, and loitering detectors.
 
-Confirmed anomalies are published over Zenoh.
+Active anomalies are published and refreshed over Zenoh.
 
 **4. Start the anomaly visualizer** (anomaly detection repo)
 
@@ -182,7 +203,7 @@ live top-down XY view showing:
 - configured geofence polygons
 - each detected person's current position and `person_id`
 - whether each person is inside or outside a geofence
-- recent published anomaly events
+- published anomalies, until their `degrade_sec` would expire
 
 This view is intended for local testing and makes it easier to compare a person's
 map-frame position with the configured geofence while verifying detector output.

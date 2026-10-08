@@ -258,7 +258,7 @@ The implementation therefore canonicalizes it before temporal processing.
 Conceptually:
 
 $$
-t_{\mu s} = \operatorname{round} \left( t_{\text{seconds}} \times 10^6 \right)
+t_{\mu s} = \mathrm{round} \left( t_{\text{seconds}} \times 10^6 \right)
 $$
 
 Then:

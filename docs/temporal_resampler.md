@@ -257,22 +257,22 @@ The implementation therefore canonicalizes it before temporal processing.
 
 Conceptually:
 
-\[
+$$
 t_{\mu s}
 =
 \operatorname{round}
 \left(
 t_{\text{seconds}} \times 10^6
 \right)
-\]
+$$
 
 Then:
 
-\[
+$$
 t_{ns}
 =
 t_{\mu s} \times 10^3
-\]
+$$
 
 All internal timeline comparisons use integer timestamps.
 
@@ -284,27 +284,27 @@ This makes exact target matching deterministic and avoids direct floating-point 
 
 The first valid raw source timestamp becomes the timeline anchor:
 
-\[
+$$
 t_0
-\]
+$$
 
-For target index \(n\) and target frequency \(f\):
+For target index $n$ and target frequency $f$:
 
-\[
+$$
 t_n
 =
 t_0 + \frac{n}{f}
-\]
+$$
 
 Default:
 
-\[
+$$
 f = 20\ \text{Hz}
-\]
+$$
 
 Therefore:
 
-\[
+$$
 \Delta t
 =
 \frac{1}{20}
@@ -312,7 +312,7 @@ Therefore:
 0.05\ \text{s}
 =
 50\ \text{ms}
-\]
+$$
 
 Conceptually:
 
@@ -358,11 +358,11 @@ The `RawTemporalBuffer` stores recent raw source frames.
 
 Current retention:
 
-\[
+$$
 T_{\text{retention}}
 =
 1.0\ \text{s}
-\]
+$$
 
 Frames are stored in source timestamp order.
 
@@ -415,9 +415,9 @@ Before ID stabilization or interpolation, person observations are filtered.
 
 A person is dropped when:
 
-\[
+$$
 person\_id < 0
-\]
+$$
 
 or when world-frame XY is invalid.
 
@@ -470,19 +470,19 @@ Long-term identity recovery remains the responsibility of the upstream tracker.
 
 # 11. Track Stabilization Window
 
-For an observation at time \(t\), local evidence is searched within:
+For an observation at time $t$, local evidence is searched within:
 
-\[
+$$
 t \pm 200\ \text{ms}
-\]
+$$
 
 Therefore:
 
-\[
+$$
 T_{\text{track}}
 =
 0.200\ \text{s}
-\]
+$$
 
 Past and future evidence are evaluated separately.
 
@@ -492,21 +492,21 @@ Past and future evidence are evaluated separately.
 
 Candidate identity consistency uses three components:
 
-\[
+$$
 S_{\text{pos}}
-\]
+$$
 
-\[
+$$
 S_{\text{vel}}
-\]
+$$
 
-\[
+$$
 S_{\text{IoU}}
-\]
+$$
 
 The nominal continuity score is:
 
-\[
+$$
 S
 =
 w_{\text{pos}}S_{\text{pos}}
@@ -514,21 +514,21 @@ w_{\text{pos}}S_{\text{pos}}
 w_{\text{vel}}S_{\text{vel}}
 +
 w_{\text{IoU}}S_{\text{IoU}}
-\]
+$$
 
 with:
 
-\[
+$$
 w_{\text{pos}} = 0.5
-\]
+$$
 
-\[
+$$
 w_{\text{vel}} = 0.3
-\]
+$$
 
-\[
+$$
 w_{\text{IoU}} = 0.2
-\]
+$$
 
 ---
 
@@ -538,19 +538,19 @@ Position consistency uses world-frame XY.
 
 For observations:
 
-\[
+$$
 p_a=(x_a,y_a)
-\]
+$$
 
 and:
 
-\[
+$$
 p_b=(x_b,y_b)
-\]
+$$
 
 the displacement is:
 
-\[
+$$
 d
 =
 \sqrt{
@@ -558,43 +558,43 @@ d
 +
 (y_b-y_a)^2
 }
-\]
+$$
 
 For:
 
-\[
+$$
 \Delta t=t_b-t_a
-\]
+$$
 
 the implied speed is:
 
-\[
+$$
 v_{\text{implied}}
 =
 \frac{d}{\Delta t}
-\]
+$$
 
 Current hard speed limit:
 
-\[
+$$
 v_{\max}
 =
 5.0\ \text{m/s}
-\]
+$$
 
 If:
 
-\[
+$$
 v_{\text{implied}}>5.0
-\]
+$$
 
 the candidate association is rejected.
 
 Otherwise:
 
-\[
+$$
 S_{\text{pos}}=1
-\]
+$$
 
 There is no gradual position-score decay below the limit.
 
@@ -604,56 +604,56 @@ There is no gradual position-score decay below the limit.
 
 If sufficient history exists, previous velocity is estimated from:
 
-\[
+$$
 p_0,t_0
-\]
+$$
 
 and:
 
-\[
+$$
 p_1,t_1
-\]
+$$
 
 Velocity:
 
-\[
+$$
 v_{\text{prev}}
 =
 \frac{p_1-p_0}{t_1-t_0}
-\]
+$$
 
 Predicted candidate position:
 
-\[
+$$
 p_{\text{pred}}
 =
 p_1
 +
 v_{\text{prev}}
 (t_c-t_1)
-\]
+$$
 
 Prediction error:
 
-\[
+$$
 e
 =
 \left\|
 p_c-p_{\text{pred}}
 \right\|
-\]
+$$
 
 Current error scale:
 
-\[
+$$
 E_{\max}
 =
 1.0\ \text{m}
-\]
+$$
 
 Velocity score:
 
-\[
+$$
 S_{\text{vel}}
 =
 \max
@@ -664,7 +664,7 @@ S_{\text{vel}}
 \frac{e}{E_{\max}}
 \right)^2
 \right)
-\]
+$$
 
 If there is insufficient history, `S_vel` is unavailable rather than zero.
 
@@ -674,39 +674,39 @@ If there is insufficient history, `S_vel` is unavailable rather than zero.
 
 Bounding boxes use:
 
-\[
+$$
 [x,y,w,h]
-\]
+$$
 
 They may internally be converted to corner form for IoU calculation.
 
 Intersection area:
 
-\[
+$$
 A_I
 =
 \max(0,x_I^{right}-x_I^{left})
 \cdot
 \max(0,y_I^{bottom}-y_I^{top})
-\]
+$$
 
 Union area:
 
-\[
+$$
 A_U
 =
 A_A+A_B-A_I
-\]
+$$
 
 Then:
 
-\[
+$$
 S_{\text{IoU}}
 =
 IoU
 =
 \frac{A_I}{A_U}
-\]
+$$
 
 There is no hard IoU rejection threshold.
 
@@ -718,9 +718,9 @@ The upstream bbox is assumed valid.
 
 Unavailable continuity components are removed rather than assigned zero.
 
-If the available component set is \(A\):
+If the available component set is $A$:
 
-\[
+$$
 S
 =
 \frac{
@@ -728,11 +728,11 @@ S
 }{
 \sum_{i\in A}w_i
 }
-\]
+$$
 
 For example, if velocity is unavailable:
 
-\[
+$$
 S
 =
 \frac{
@@ -742,7 +742,7 @@ S
 }{
 0.7
 }
-\]
+$$
 
 ---
 
@@ -750,20 +750,20 @@ S
 
 Past and future evidence are evaluated independently.
 
-For candidate ID \(k\), if observation scores are:
+For candidate ID $k$, if observation scores are:
 
-\[
+$$
 s_1,s_2,\ldots,s_m
-\]
+$$
 
 the candidate score is:
 
-\[
+$$
 S_k
 =
 \frac{1}{m}
 \sum_{i=1}^{m}s_i
-\]
+$$
 
 Observation count does not multiply the score.
 
@@ -775,21 +775,21 @@ No top-K candidate scheme is used.
 
 Accepted:
 
-\[
+$$
 S \ge 0.75
-\]
+$$
 
 Ambiguous:
 
-\[
+$$
 0.50 \le S < 0.75
-\]
+$$
 
 Rejected:
 
-\[
+$$
 S < 0.50
-\]
+$$
 
 The default policy is:
 
@@ -866,29 +866,29 @@ There is no persistent stabilized-ID cache in V1.
 
 Person and joint interpolation use:
 
-\[
+$$
 T_{\text{interp}}
 =
 50\ \text{ms}
-\]
+$$
 
 The search range around a target is:
 
-\[
+$$
 t-50\ \text{ms}
-\]
+$$
 
 to:
 
-\[
+$$
 t+50\ \text{ms}
-\]
+$$
 
 The largest natural left-to-right interpolation span is therefore:
 
-\[
+$$
 100\ \text{ms}
-\]
+$$
 
 No separate maximum interpolation gap is used.
 
@@ -898,31 +898,31 @@ No separate maximum interpolation gap is used.
 
 Interpolation may require a future endpoint up to:
 
-\[
+$$
 50\ \text{ms}
-\]
+$$
 
 after the target.
 
 That endpoint may itself require:
 
-\[
+$$
 200\ \text{ms}
-\]
+$$
 
 of future ID-stabilization evidence.
 
 Therefore:
 
-\[
+$$
 T_{\text{lookahead}}
 =
 T_{\text{interp}}
 +
 T_{\text{track}}
-\]
+$$
 
-\[
+$$
 T_{\text{lookahead}}
 =
 50\ \text{ms}
@@ -930,7 +930,7 @@ T_{\text{lookahead}}
 200\ \text{ms}
 =
 250\ \text{ms}
-\]
+$$
 
 This value is derived rather than independently tuned.
 
@@ -942,11 +942,11 @@ The normalized visualization therefore normally lags the raw visualization by at
 
 If:
 
-\[
+$$
 t_{\text{raw}}
 =
 t_{\text{target}}
-\]
+$$
 
 the raw frame still passes through:
 
@@ -970,33 +970,33 @@ Joint normalization still applies.
 
 For left endpoint:
 
-\[
+$$
 (t_L,x_L)
-\]
+$$
 
 right endpoint:
 
-\[
+$$
 (t_R,x_R)
-\]
+$$
 
-and target time \(t\):
+and target time $t$:
 
-\[
+$$
 \alpha
 =
 \frac{t-t_L}{t_R-t_L}
-\]
+$$
 
 Then:
 
-\[
+$$
 x(t)
 =
 (1-\alpha)x_L
 +
 \alpha x_R
-\]
+$$
 
 This is standard linear interpolation.
 
@@ -1030,39 +1030,39 @@ No whole-person one-sided extrapolation is used.
 
 For:
 
-\[
+$$
 p_L=(x_L,y_L)
-\]
+$$
 
 and:
 
-\[
+$$
 p_R=(x_R,y_R)
-\]
+$$
 
 the target position is:
 
-\[
+$$
 p(t)
 =
 (1-\alpha)p_L
 +
 \alpha p_R
-\]
+$$
 
 Therefore:
 
-\[
+$$
 x(t)
 =
 (1-\alpha)x_L+\alpha x_R
-\]
+$$
 
-\[
+$$
 y(t)
 =
 (1-\alpha)y_L+\alpha y_R
-\]
+$$
 
 ---
 
@@ -1070,21 +1070,21 @@ y(t)
 
 BBox stays in:
 
-\[
+$$
 [x,y,w,h]
-\]
+$$
 
 format.
 
 Each component is linearly interpolated:
 
-\[
+$$
 bbox(t)
 =
 (1-\alpha)bbox_L
 +
 \alpha bbox_R
-\]
+$$
 
 No additional bbox validity filter is applied.
 
@@ -1094,21 +1094,21 @@ No additional bbox validity filter is applied.
 
 For an exact timestamp hit:
 
-\[
+$$
 score_{out}
 =
 score_{raw}
-\]
+$$
 
 For interpolation, use the actual selected left and right person observations:
 
-\[
+$$
 score_{out}
 =
 \frac{
 score_L+score_R
 }{2}
-\]
+$$
 
 This is a simple arithmetic mean.
 
@@ -1122,23 +1122,23 @@ Each person has exactly 17 COCO joints.
 
 A joint is:
 
-\[
+$$
 [x,y,confidence]
-\]
+$$
 
 Current usability threshold:
 
-\[
+$$
 c_{\min}
 =
 0.30
-\]
+$$
 
 A raw joint is usable when:
 
-\[
+$$
 confidence \ge 0.30
-\]
+$$
 
 ---
 
@@ -1155,25 +1155,25 @@ For each joint index:
 
 Coordinates:
 
-\[
+$$
 x(t)
 =
 (1-\alpha)x_L+\alpha x_R
-\]
+$$
 
-\[
+$$
 y(t)
 =
 (1-\alpha)y_L+\alpha y_R
-\]
+$$
 
 Output confidence:
 
-\[
+$$
 c_{out}
 =
 \min(c_L,c_R)
-\]
+$$
 
 If either side is unavailable:
 
@@ -1189,9 +1189,9 @@ For an exact target:
 
 If:
 
-\[
+$$
 confidence \ge 0.30
-\]
+$$
 
 the raw joint is preserved.
 
@@ -1305,21 +1305,21 @@ If bracketing source frames do not exist, the target is skipped.
 
 A source gap greater than:
 
-\[
+$$
 1.0\ \text{s}
-\]
+$$
 
 is treated as a discontinuity.
 
 If:
 
-\[
+$$
 t_{\text{new}}
 -
 t_{\text{previous}}
 >
 1.0\ \text{s}
-\]
+$$
 
 then:
 
@@ -1363,9 +1363,9 @@ All per-device resamplers write to one shared `NormalizedFrameQueue`.
 
 Default capacity:
 
-\[
+$$
 128
-\]
+$$
 
 When the queue is full:
 
@@ -1429,15 +1429,15 @@ These are intended to be changed without editing algorithm code.
 
 Default:
 
-\[
+$$
 20\ \text{FPS}
-\]
+$$
 
 At 20 FPS:
 
-\[
+$$
 \Delta t=50\ \text{ms}
-\]
+$$
 
 Increasing it creates denser normalized targets and increases downstream processing load.
 
@@ -1449,9 +1449,9 @@ Decreasing it produces a lower-frequency normalized stream.
 
 Default:
 
-\[
+$$
 128
-\]
+$$
 
 This controls the maximum number of normalized frames held for downstream processing.
 
@@ -1475,53 +1475,53 @@ Located in:
 
 Track evidence window:
 
-\[
+$$
 T_{\text{track}}
 =
 200\ \text{ms}
-\]
+$$
 
 Maximum implied speed:
 
-\[
+$$
 v_{\max}
 =
 5.0\ \text{m/s}
-\]
+$$
 
 Velocity error scale:
 
-\[
+$$
 E_{\max}
 =
 1.0\ \text{m}
-\]
+$$
 
 Score weights:
 
-\[
+$$
 w_{\text{pos}}=0.5
-\]
+$$
 
-\[
+$$
 w_{\text{vel}}=0.3
-\]
+$$
 
-\[
+$$
 w_{\text{IoU}}=0.2
-\]
+$$
 
 Acceptance threshold:
 
-\[
+$$
 S_{\text{accept}}=0.75
-\]
+$$
 
 Rejection threshold:
 
-\[
+$$
 S_{\text{reject}}=0.50
-\]
+$$
 
 ---
 
@@ -1533,19 +1533,19 @@ Located in:
 
 Interpolation window:
 
-\[
+$$
 T_{\text{interp}}
 =
 50\ \text{ms}
-\]
+$$
 
 Joint confidence threshold:
 
-\[
+$$
 c_{\min}
 =
 0.30
-\]
+$$
 
 ---
 
@@ -1553,11 +1553,11 @@ c_{\min}
 
 Raw retention:
 
-\[
+$$
 T_{\text{retention}}
 =
 1.0\ \text{s}
-\]
+$$
 
 The same one-second scale is used for source-discontinuity detection.
 
@@ -1647,17 +1647,17 @@ Required lookahead should not be tuned independently.
 
 It is derived as:
 
-\[
+$$
 T_{\text{lookahead}}
 =
 T_{\text{interp}}
 +
 T_{\text{track}}
-\]
+$$
 
 Currently:
 
-\[
+$$
 T_{\text{lookahead}}
 =
 50\ \text{ms}
@@ -1665,7 +1665,7 @@ T_{\text{lookahead}}
 200\ \text{ms}
 =
 250\ \text{ms}
-\]
+$$
 
 ---
 

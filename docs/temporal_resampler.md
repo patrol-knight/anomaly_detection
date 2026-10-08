@@ -258,20 +258,13 @@ The implementation therefore canonicalizes it before temporal processing.
 Conceptually:
 
 $$
-t_{\mu s}
-=
-\operatorname{round}
-\left(
-t_{\text{seconds}} \times 10^6
-\right)
+t_{\mu s} = \operatorname{round} \left( t_{\text{seconds}} \times 10^6 \right)
 $$
 
 Then:
 
 $$
-t_{ns}
-=
-t_{\mu s} \times 10^3
+t_{ns} = t_{\mu s} \times 10^3
 $$
 
 All internal timeline comparisons use integer timestamps.
@@ -291,9 +284,7 @@ $$
 For target index $n$ and target frequency $f$:
 
 $$
-t_n
-=
-t_0 + \frac{n}{f}
+t_n = t_0 + \frac{n}{f}
 $$
 
 Default:
@@ -305,13 +296,7 @@ $$
 Therefore:
 
 $$
-\Delta t
-=
-\frac{1}{20}
-=
-0.05\ \text{s}
-=
-50\ \text{ms}
+\Delta t = \frac{1}{20} = 0.05\ \text{s} = 50\ \text{ms}
 $$
 
 Conceptually:
@@ -359,9 +344,7 @@ The `RawTemporalBuffer` stores recent raw source frames.
 Current retention:
 
 $$
-T_{\text{retention}}
-=
-1.0\ \text{s}
+T_{\text{retention}} = 1.0\ \text{s}
 $$
 
 Frames are stored in source timestamp order.
@@ -479,9 +462,7 @@ $$
 Therefore:
 
 $$
-T_{\text{track}}
-=
-0.200\ \text{s}
+T_{\text{track}} = 0.200\ \text{s}
 $$
 
 Past and future evidence are evaluated separately.
@@ -507,13 +488,7 @@ $$
 The nominal continuity score is:
 
 $$
-S
-=
-w_{\text{pos}}S_{\text{pos}}
-+
-w_{\text{vel}}S_{\text{vel}}
-+
-w_{\text{IoU}}S_{\text{IoU}}
+S = w_{\text{pos}}S_{\text{pos}} + w_{\text{vel}}S_{\text{vel}} + w_{\text{IoU}}S_{\text{IoU}}
 $$
 
 with:
@@ -551,13 +526,7 @@ $$
 the displacement is:
 
 $$
-d
-=
-\sqrt{
-(x_b-x_a)^2
-+
-(y_b-y_a)^2
-}
+d = \sqrt{ (x_b-x_a)^2 + (y_b-y_a)^2 }
 $$
 
 For:
@@ -569,17 +538,13 @@ $$
 the implied speed is:
 
 $$
-v_{\text{implied}}
-=
-\frac{d}{\Delta t}
+v_{\text{implied}} = \frac{d}{\Delta t}
 $$
 
 Current hard speed limit:
 
 $$
-v_{\max}
-=
-5.0\ \text{m/s}
+v_{\max} = 5.0\ \text{m/s}
 $$
 
 If:
@@ -617,53 +582,31 @@ $$
 Velocity:
 
 $$
-v_{\text{prev}}
-=
-\frac{p_1-p_0}{t_1-t_0}
+v_{\text{prev}} = \frac{p_1-p_0}{t_1-t_0}
 $$
 
 Predicted candidate position:
 
 $$
-p_{\text{pred}}
-=
-p_1
-+
-v_{\text{prev}}
-(t_c-t_1)
+p_{\text{pred}} = p_1 + v_{\text{prev}} (t_c-t_1)
 $$
 
 Prediction error:
 
 $$
-e
-=
-\left\|
-p_c-p_{\text{pred}}
-\right\|
+e = \left\| p_c-p_{\text{pred}} \right\|
 $$
 
 Current error scale:
 
 $$
-E_{\max}
-=
-1.0\ \text{m}
+E_{\max} = 1.0\ \text{m}
 $$
 
 Velocity score:
 
 $$
-S_{\text{vel}}
-=
-\max
-\left(
-0,\,
-1-
-\left(
-\frac{e}{E_{\max}}
-\right)^2
-\right)
+S_{\text{vel}} = \max \left( 0,\, 1- \left( \frac{e}{E_{\max}} \right)^2 \right)
 $$
 
 If there is insufficient history, `S_vel` is unavailable rather than zero.
@@ -683,29 +626,19 @@ They may internally be converted to corner form for IoU calculation.
 Intersection area:
 
 $$
-A_I
-=
-\max(0,x_I^{right}-x_I^{left})
-\cdot
-\max(0,y_I^{bottom}-y_I^{top})
+A_I = \max(0,x_I^{right}-x_I^{left}) \cdot \max(0,y_I^{bottom}-y_I^{top})
 $$
 
 Union area:
 
 $$
-A_U
-=
-A_A+A_B-A_I
+A_U = A_A+A_B-A_I
 $$
 
 Then:
 
 $$
-S_{\text{IoU}}
-=
-IoU
-=
-\frac{A_I}{A_U}
+S_{\text{IoU}} = IoU = \frac{A_I}{A_U}
 $$
 
 There is no hard IoU rejection threshold.
@@ -721,27 +654,13 @@ Unavailable continuity components are removed rather than assigned zero.
 If the available component set is $A$:
 
 $$
-S
-=
-\frac{
-\sum_{i\in A}w_iS_i
-}{
-\sum_{i\in A}w_i
-}
+S = \frac{ \sum_{i\in A}w_iS_i }{ \sum_{i\in A}w_i }
 $$
 
 For example, if velocity is unavailable:
 
 $$
-S
-=
-\frac{
-0.5S_{\text{pos}}
-+
-0.2S_{\text{IoU}}
-}{
-0.7
-}
+S = \frac{ 0.5S_{\text{pos}} + 0.2S_{\text{IoU}} }{ 0.7 }
 $$
 
 ---
@@ -759,10 +678,7 @@ $$
 the candidate score is:
 
 $$
-S_k
-=
-\frac{1}{m}
-\sum_{i=1}^{m}s_i
+S_k = \frac{1}{m} \sum_{i=1}^{m}s_i
 $$
 
 Observation count does not multiply the score.
@@ -867,9 +783,7 @@ There is no persistent stabilized-ID cache in V1.
 Person and joint interpolation use:
 
 $$
-T_{\text{interp}}
-=
-50\ \text{ms}
+T_{\text{interp}} = 50\ \text{ms}
 $$
 
 The search range around a target is:
@@ -915,21 +829,11 @@ of future ID-stabilization evidence.
 Therefore:
 
 $$
-T_{\text{lookahead}}
-=
-T_{\text{interp}}
-+
-T_{\text{track}}
+T_{\text{lookahead}} = T_{\text{interp}} + T_{\text{track}}
 $$
 
 $$
-T_{\text{lookahead}}
-=
-50\ \text{ms}
-+
-200\ \text{ms}
-=
-250\ \text{ms}
+T_{\text{lookahead}} = 50\ \text{ms} + 200\ \text{ms} = 250\ \text{ms}
 $$
 
 This value is derived rather than independently tuned.
@@ -943,9 +847,7 @@ The normalized visualization therefore normally lags the raw visualization by at
 If:
 
 $$
-t_{\text{raw}}
-=
-t_{\text{target}}
+t_{\text{raw}} = t_{\text{target}}
 $$
 
 the raw frame still passes through:
@@ -983,19 +885,13 @@ $$
 and target time $t$:
 
 $$
-\alpha
-=
-\frac{t-t_L}{t_R-t_L}
+\alpha = \frac{t-t_L}{t_R-t_L}
 $$
 
 Then:
 
 $$
-x(t)
-=
-(1-\alpha)x_L
-+
-\alpha x_R
+x(t) = (1-\alpha)x_L + \alpha x_R
 $$
 
 This is standard linear interpolation.
@@ -1043,25 +939,17 @@ $$
 the target position is:
 
 $$
-p(t)
-=
-(1-\alpha)p_L
-+
-\alpha p_R
+p(t) = (1-\alpha)p_L + \alpha p_R
 $$
 
 Therefore:
 
 $$
-x(t)
-=
-(1-\alpha)x_L+\alpha x_R
+x(t) = (1-\alpha)x_L+\alpha x_R
 $$
 
 $$
-y(t)
-=
-(1-\alpha)y_L+\alpha y_R
+y(t) = (1-\alpha)y_L+\alpha y_R
 $$
 
 ---
@@ -1079,11 +967,7 @@ format.
 Each component is linearly interpolated:
 
 $$
-bbox(t)
-=
-(1-\alpha)bbox_L
-+
-\alpha bbox_R
+bbox(t) = (1-\alpha)bbox_L + \alpha bbox_R
 $$
 
 No additional bbox validity filter is applied.
@@ -1095,19 +979,13 @@ No additional bbox validity filter is applied.
 For an exact timestamp hit:
 
 $$
-score_{out}
-=
-score_{raw}
+score_{out} = score_{raw}
 $$
 
 For interpolation, use the actual selected left and right person observations:
 
 $$
-score_{out}
-=
-\frac{
-score_L+score_R
-}{2}
+score_{out} = \frac{ score_L+score_R }{2}
 $$
 
 This is a simple arithmetic mean.
@@ -1129,9 +1007,7 @@ $$
 Current usability threshold:
 
 $$
-c_{\min}
-=
-0.30
+c_{\min} = 0.30
 $$
 
 A raw joint is usable when:
@@ -1156,23 +1032,17 @@ For each joint index:
 Coordinates:
 
 $$
-x(t)
-=
-(1-\alpha)x_L+\alpha x_R
+x(t) = (1-\alpha)x_L+\alpha x_R
 $$
 
 $$
-y(t)
-=
-(1-\alpha)y_L+\alpha y_R
+y(t) = (1-\alpha)y_L+\alpha y_R
 $$
 
 Output confidence:
 
 $$
-c_{out}
-=
-\min(c_L,c_R)
+c_{out} = \min(c_L,c_R)
 $$
 
 If either side is unavailable:
@@ -1314,11 +1184,7 @@ is treated as a discontinuity.
 If:
 
 $$
-t_{\text{new}}
--
-t_{\text{previous}}
->
-1.0\ \text{s}
+t_{\text{new}} - t_{\text{previous}} > 1.0\ \text{s}
 $$
 
 then:
@@ -1476,25 +1342,19 @@ Located in:
 Track evidence window:
 
 $$
-T_{\text{track}}
-=
-200\ \text{ms}
+T_{\text{track}} = 200\ \text{ms}
 $$
 
 Maximum implied speed:
 
 $$
-v_{\max}
-=
-5.0\ \text{m/s}
+v_{\max} = 5.0\ \text{m/s}
 $$
 
 Velocity error scale:
 
 $$
-E_{\max}
-=
-1.0\ \text{m}
+E_{\max} = 1.0\ \text{m}
 $$
 
 Score weights:
@@ -1534,17 +1394,13 @@ Located in:
 Interpolation window:
 
 $$
-T_{\text{interp}}
-=
-50\ \text{ms}
+T_{\text{interp}} = 50\ \text{ms}
 $$
 
 Joint confidence threshold:
 
 $$
-c_{\min}
-=
-0.30
+c_{\min} = 0.30
 $$
 
 ---
@@ -1554,9 +1410,7 @@ $$
 Raw retention:
 
 $$
-T_{\text{retention}}
-=
-1.0\ \text{s}
+T_{\text{retention}} = 1.0\ \text{s}
 $$
 
 The same one-second scale is used for source-discontinuity detection.
@@ -1648,23 +1502,13 @@ Required lookahead should not be tuned independently.
 It is derived as:
 
 $$
-T_{\text{lookahead}}
-=
-T_{\text{interp}}
-+
-T_{\text{track}}
+T_{\text{lookahead}} = T_{\text{interp}} + T_{\text{track}}
 $$
 
 Currently:
 
 $$
-T_{\text{lookahead}}
-=
-50\ \text{ms}
-+
-200\ \text{ms}
-=
-250\ \text{ms}
+T_{\text{lookahead}} = 50\ \text{ms} + 200\ \text{ms} = 250\ \text{ms}
 $$
 
 ---

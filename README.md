@@ -207,3 +207,12 @@ live top-down XY view showing:
 
 This view is intended for local testing and makes it easier to compare a person's
 map-frame position with the configured geofence while verifying detector output.
+
+**5. Or view the whole pipeline in one window** (anomaly detection repo)
+
+    source .venv/bin/activate
+    python -m scripts.pipeline_visualizer --device-id iot-01
+
+Shows the raw skeleton, resampled skeleton and anomaly views side by side
+(`RAW INPUT | RESAMPLED SKELETON | ANOMALY DETECTION`), each drawn exactly as
+its standalone visualizer draws it. Use `--panel-height` to resize the window.

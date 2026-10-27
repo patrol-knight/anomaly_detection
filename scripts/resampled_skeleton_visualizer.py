@@ -90,6 +90,20 @@ def render(frame: dict | None, status: str) -> np.ndarray:
     return canvas
 
 
+def frame_status(
+    frame: dict | None, received_at: float, device_id: str, stale_sec: float, target_fps
+) -> tuple[dict | None, str]:
+    """LatestNormalizedFrame.get() -> (frame to draw, status line); a stale frame is cleared."""
+    if frame is None:
+        return None, f"{device_id}: waiting for normalized frames"
+    if time.monotonic() - received_at > stale_sec:
+        return None, f"{device_id}: no normalized frames for {time.monotonic() - received_at:.0f}s"
+    return frame, (
+        f"{device_id}  normalized frame {frame.get('frame_index')}  "
+        f"persons {len(frame.get('persons', []))}  @{target_fps}fps"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--device-id", required=True, help="Device whose resampled skeletons to show, e.g. iot-01")
@@ -108,17 +122,7 @@ def main() -> None:
         cv2.namedWindow(window, cv2.WINDOW_AUTOSIZE)
 
         while True:
-            frame, received_at = latest.get()
-            if frame is None:
-                status = f"{args.device_id}: waiting for normalized frames"
-            elif time.monotonic() - received_at > args.stale_sec:
-                frame, status = None, f"{args.device_id}: no normalized frames for {time.monotonic() - received_at:.0f}s"
-            else:
-                status = (
-                    f"{args.device_id}  normalized frame {frame.get('frame_index')}  "
-                    f"persons {len(frame.get('persons', []))}  @{config['target_fps']}fps"
-                )
-
+            frame, status = frame_status(*latest.get(), args.device_id, args.stale_sec, config["target_fps"])
             cv2.imshow(window, render(frame, status))
             if cv2.waitKey(30) & 0xFF in (ord("q"), 27):
                 break

@@ -1,0 +1,3 @@
+# Temporal resampler runtime config.
+target_fps: 20
+queue_maxlen: 128

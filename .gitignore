@@ -4,3 +4,8 @@ __pycache__/
 .venv/
 # System files
 .DS_Store
+
+tests/
+pytest.ini
+requirements-dev.txt
+.pytest_cache/

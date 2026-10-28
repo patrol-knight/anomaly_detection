@@ -7,7 +7,7 @@ publishes anomalies over Zenoh.
 
 ```
 anomaly_detection
-├── anomaly_detection/      # detection algorithm (AnomalyDetector)
+├── anomaly_detection/      # rule-based detectors and the active-anomaly registry
 ├── transport/              # Zenoh transport package (ZenohTransport)
 ├── docs/                   # transport guide and topic formats
 ├── experiment/             # publishes fake anomalies to test the transport
@@ -49,139 +49,170 @@ docker compose up --build
 Both options install the Python dependencies from
 [`requirements.txt`](./requirements.txt).
 
-## Legacy: ROS 2 package
+## Temporal Resampler
 
-> Everything below describes the original ROS 2 `lying_down_detection`
-> package. This repo no longer builds or runs on ROS 2 -- see "Structure"
-> above for how things work now. The section is kept because
-> [`lying_down_detection/rendering.py`](./anomaly_detection/lying_down_detection/rendering.py)'s
-> man-down heuristic (bbox width > height) is a useful reference for
-> whoever implements anomaly detection's real detection logic.
+The Temporal Resampler converts irregular skeleton frames from Zenoh into a
+fixed-rate skeleton stream for downstream anomaly detection. It runs separately
+for each IoT device and preserves the existing skeleton JSON format.
 
-# lying_down_detection
+### Running
 
-ROS 2 package for detecting people who appear to be lying down from
-`/skeleton_detection/frame` messages.
+**1. Start a local Zenoh router** (anomaly detection repo)
 
-## Description
+    ./scripts/test_zenohd.sh
 
-The `lying_down_node` subscribes to:
+This starts a throwaway local Zenoh router. Keep this terminal open and stop it
+with `Ctrl+C` when you're done.
 
-- `/skeleton_detection/frame` as `skeleton_detection/msg/SkeletonFrame`
+**2. Start the IoT stack and skeleton detection**
 
-The node publishes:
+IoT repo:
 
-- `/man_down` as `sensor_msgs/msg/Image`
+    ./launch.sh up diagnose:=true
 
-Each output image has:
+Skeleton detection repo:
 
-- all detected joints and skeleton connections
-- a red bounding box and `man down!` label when `bbox.width > bbox.height`
-- a black background
+    docker compose up
 
-Default render size is `800x600`, configurable through ROS parameters in
-[config/lying_down_detection.yaml](./config/lying_down_detection.yaml).
+Skeleton detection publishes `SkeletonFrame` on ROS 2. The IoT `zenoh_bridge`
+converts each person's position to map-frame `(x, y)` using the device pose and
+camera offset, then publishes the frame over Zenoh.
 
-## Build
+**3. Open the raw skeleton visualizer** (anomaly detection repo)
 
-From the workspace root:
+    source .venv/bin/activate
+    python -m scripts.skeleton_visualizer --device-id iot-01
 
-```bash
-cd /home/smores/anomaly_detection_ws
-source /opt/ros/humble/setup.bash
-colcon build --packages-select skeleton_detection lying_down_detection
-source install/setup.bash
-```
+This shows the raw skeleton frames received directly from Zenoh.
 
-`lying_down_detection` depends on the `SkeletonFrame` message from
-`skeleton_detection`, so building both packages together is the safest option.
-
-## Run
-
-The lying-down node needs `/skeleton_detection/frame`, so start the skeleton
-detector first, then start `lying_down_node`.
-
-Terminal 1, skeleton detection:
-
-```bash
-cd /home/smores/anomaly_detection_ws
-source src/skeleton_detection_pifpaf/pifpaf_env/bin/activate
-source /opt/ros/humble/setup.bash
-source install/setup.bash
-ros2 launch skeleton_detection skeleton_detection.launch.py
-```
-
-Terminal 2, lying-down detection:
-
-```bash
-cd /home/smores/anomaly_detection_ws
-source /opt/ros/humble/setup.bash
-source install/setup.bash
-ros2 launch lying_down_detection lying_down_detection.launch.py
-```
-
-## Testing
-
-### Unit Test
-
-To validate the rendering logic without running ROS topics:
-
-```bash
-cd /home/smores/anomaly_detection_ws
-PYTHONPATH=src/lying_down_detection python3 -m pytest \
-  src/lying_down_detection/test/test_rendering.py
-```
-
-This checks:
-
-- a red box is drawn when `width > height`
-- no red box is drawn when `width <= height`
-- joint coordinates scale correctly to the output image size
-
-### Live Test
-
-To test the full node end-to-end:
-
-1. Launch `skeleton_detection`.
-2. Launch `lying_down_detection`.
-3. Open an image viewer on `/man_down`.
-4. Confirm the output image shows all skeletons on a black background.
-5. Confirm only people whose bounding box is wider than tall get a red box and
-   `man down!`.
-
-## Visualize In `rqt`
-
-If you already use this command to open `rqt`:
-
-```bash
-source src/skeleton_detection_pifpaf/pifpaf_env/bin/activate
-src/skeleton_detection_pifpaf/pifpaf_env/bin/python3 /opt/ros/humble/bin/rqt
-```
-
-you can visualize `/man_down` in either of these ways.
-
-### Option 1: Add `/man_down` To The Existing `rqt` Window
-
-Inside `rqt`:
-
-1. Open `Plugins > Visualization > Image View` again.
-2. Dock the new image pane where you want it.
-3. Set that pane's topic to `/man_down`.
-
-This is the easiest way if you want raw image, skeleton output, and man-down
-output in one window.
-
-### Option 2: Open A Separate `rqt_image_view` Window For `/man_down`
+**4. Open the resampled skeleton visualizer** (anomaly detection repo)
 
 In another terminal:
 
-```bash
-cd /home/smores/anomaly_detection_ws
-source /opt/ros/humble/setup.bash
-source install/setup.bash
-source src/skeleton_detection_pifpaf/pifpaf_env/bin/activate
-src/skeleton_detection_pifpaf/pifpaf_env/bin/python3 /opt/ros/humble/bin/rqt \
-  --standalone rqt_image_view
-```
+    source .venv/bin/activate
+    python -m scripts.resampled_skeleton_visualizer --device-id iot-01
 
-Then select `/man_down` from the topic dropdown in that new window.
+This passes the same Zenoh skeleton stream through the Temporal Resampler and
+shows the normalized output. By default, the resampler outputs a 20 FPS
+source-time stream.
+
+## Rule-based Anomaly Detection
+
+The rule-based anomaly detection pipeline consumes the normalized skeleton stream
+produced by the Temporal Resampler and detects three classical anomalies:
+`lying_down`, `trespassing`, and `loitering`.
+
+Each detector evaluates recent skeleton history independently and decides
+whether its anomaly type is currently active for each person. Active types of
+the same person are merged into one anomaly and published over Zenoh.
+
+### Detectors
+
+- **Lying Down**
+  - Evaluated at 5 Hz.
+  - Uses a 2-second history window.
+  - Requires at least 80% of valid observations to satisfy:
+    - bounding-box width / height > 1.2
+    - torso angle > 60° from vertical
+  - A person must have a full 2 seconds of history before an anomaly can be
+    confirmed.
+
+- **Trespassing**
+  - Evaluated at 5 Hz.
+  - Uses a 2-second history window.
+  - Requires at least 80% of valid map-frame `(x, y)` observations to lie inside
+    a configured geofence.
+  - Geofences are defined as 2D polygons in `config/geofences.yaml`.
+  - A person must have a full 2 seconds of history before an anomaly can be
+    confirmed.
+
+- **Loitering**
+  - Evaluated at 1 Hz.
+  - Uses a 30-second `(timestamp, x, y)` history.
+  - The first valid position in the current window is used as the anchor.
+  - At least 80% of valid samples must remain within a 2 m radius of the anchor.
+  - A full 30 seconds of history is required before an anomaly can be confirmed.
+
+### Publishing
+
+`anomaly_detection/registry.py` keeps one active anomaly per
+`(device_id, person_id)` with a stable UUID, while the detectors keep only
+their own per-type state:
+
+- A person's first active type creates the anomaly and publishes it right away
+  (`detected_at` is host wall-clock time). Further types join the same anomaly,
+  e.g. `types = ["lying_down", "trespassing"]`; `confidence` is the highest
+  per-type confidence and `x`/`y` come from the newest observation.
+- Every unresolved active anomaly is refreshed at 1 Hz (wall clock). When no
+  type is active any more, refreshes stop and `mission_manager` drops it after
+  `degrade_sec`. If the person becomes anomalous again later, it is a new UUID.
+- `degrade_sec` maps each type's confidence linearly over 0.80-1.00 onto
+  loitering 3-4 s, trespassing 5-10 s, lying_down 15-30 s; a merged anomaly
+  uses the longest.
+- An anomaly the operator resolves is never published again, but stays tracked
+  (including newly added types) until all its types end, so it is not raised
+  again under a new UUID.
+- A device with no skeleton frames for 5 s has its anomalies and detector
+  state dropped; if it comes back, detection starts from scratch.
+
+See [`docs/zenoh_transport.md`](./docs/zenoh_transport.md) for the transport
+contract.
+
+### Running
+
+**1. Start a local Zenoh router** (anomaly detection repo)
+
+    ./scripts/test_zenohd.sh
+
+Keep this terminal open while testing.
+
+**2. Start the IoT stack and skeleton detection**
+
+IoT repo:
+
+    ./launch.sh up diagnose:=true
+
+Skeleton detection repo:
+
+    docker compose up
+
+Skeleton detection publishes `SkeletonFrame` on ROS 2. The IoT `zenoh_bridge`
+converts each person's position to map-frame `(x, y)` using the device pose and
+camera offset, then publishes the frame over Zenoh.
+
+**3. Start rule-based anomaly detection** (anomaly detection repo)
+
+    source .venv/bin/activate
+    python3 main.py
+
+`main.py` subscribes to the skeleton stream, runs the Temporal Resampler, and
+evaluates the lying-down, trespassing, and loitering detectors.
+
+Active anomalies are published and refreshed over Zenoh.
+
+**4. Start the anomaly visualizer** (anomaly detection repo)
+
+In another terminal:
+
+    source .venv/bin/activate
+    python -m scripts.anomaly_visualizer --device-id iot-01
+
+The anomaly visualizer prints anomaly messages received over Zenoh and displays a
+live top-down XY view showing:
+
+- configured geofence polygons
+- each detected person's current position and `person_id`
+- whether each person is inside or outside a geofence
+- published anomalies, until their `degrade_sec` would expire
+
+This view is intended for local testing and makes it easier to compare a person's
+map-frame position with the configured geofence while verifying detector output.
+
+**5. Or view the whole pipeline in one window** (anomaly detection repo)
+
+    source .venv/bin/activate
+    python -m scripts.pipeline_visualizer --device-id iot-01
+
+Shows the raw skeleton, resampled skeleton and anomaly views side by side
+(`RAW INPUT | RESAMPLED SKELETON | ANOMALY DETECTION`), each drawn exactly as
+its standalone visualizer draws it. Use `--panel-height` to resize the window.

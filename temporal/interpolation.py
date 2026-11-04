@@ -1,82 +1,72 @@
-from collections import defaultdict
+"""Stage 2 of the V1.1 resampler: map-frame joints on the output grid.
+
+The search is centered on the OUTPUT target timestamp. Every joint picks its own nearest valid left
+and right endpoints within +-R; nothing is extrapolated and nothing is written back to raw history.
+"""
+
 from dataclasses import replace
 
-from .frames import Person, RawFrame, to_ns
+from .frames import NUM_JOINTS, MapPerson, joint_valid
 
-# Algorithm hyperparameters. Not user-facing config.
-INTERPOLATION_WINDOW_SEC = 0.050
-JOINT_CONFIDENCE_THRESHOLD = 0.30
+MISSING_INTERPOLATED_JOINT = (None, None, None, 0.0)
 
-INTERPOLATION_WINDOW_NS = to_ns(INTERPOLATION_WINDOW_SEC)
-MISSING_JOINT = (None, None, 0.0)
+# A finalized observation is (ts_ns, MapPerson) whose person_id is already the stable ID.
 
 
-def exact_frame(frames, target_ns: int) -> RawFrame | None:
-    return next((f for f in frames if f.ts_ns == target_ns), None)
+def has_valid_joint(person) -> bool:
+    return any(joint_valid(j) for j in person.joints)
 
 
-def window_frames(frames, target_ns: int) -> list:
-    return [f for f in frames if abs(f.ts_ns - target_ns) <= INTERPOLATION_WINDOW_NS]
-
-
-def has_bracketing_frames(frames, target_ns: int) -> bool:
-    """True if raw frames exist on both sides of target_ns within the interpolation window."""
-    near = window_frames(frames, target_ns)
-    return any(f.ts_ns < target_ns for f in near) and any(f.ts_ns > target_ns for f in near)
-
-
-def _usable(joint) -> bool:
-    return joint[2] >= JOINT_CONFIDENCE_THRESHOLD
-
-
-def exact_persons(frame: RawFrame) -> list:
-    """Raw persons as-is, with unusable joints blanked."""
-    return [
-        replace(p, joints=tuple(j if _usable(j) else MISSING_JOINT for j in p.joints))
-        for p in frame.persons
-    ]
+def exact_persons(persons) -> list:
+    """Measured persons as-is (values, missing slots, confidences, score); output rule applied."""
+    return [p for p in persons if has_valid_joint(p)]
 
 
 def _alpha(t_left: int, t_right: int, target_ns: int) -> float:
     return (target_ns - t_left) / (t_right - t_left)
 
 
-def _lerp(left, right, alpha: float) -> tuple:
-    return tuple((1.0 - alpha) * a + alpha * b for a, b in zip(left, right))
-
-
 def _interpolate_joint(index: int, before: list, after: list, target_ns: int) -> tuple:
-    left = next(((t, p.joints[index]) for t, p in before if _usable(p.joints[index])), None)
-    right = next(((t, p.joints[index]) for t, p in after if _usable(p.joints[index])), None)
+    """Nearest valid left/right endpoint of this joint (each list nearest first), linear in source time."""
+    left = next(((t, p.joints[index]) for t, p in before if joint_valid(p.joints[index])), None)
+    right = next(((t, p.joints[index]) for t, p in after if joint_valid(p.joints[index])), None)
     if left is None or right is None:
-        return MISSING_JOINT
+        return MISSING_INTERPOLATED_JOINT
     (t_left, joint_left), (t_right, joint_right) = left, right
-    x, y = _lerp(joint_left[:2], joint_right[:2], _alpha(t_left, t_right, target_ns))
-    return (x, y, min(joint_left[2], joint_right[2]))
+    alpha = _alpha(t_left, t_right, target_ns)
+    xyz = tuple((1.0 - alpha) * a + alpha * b for a, b in zip(joint_left[:3], joint_right[:3]))
+    return xyz + (min(joint_left[3], joint_right[3]),)
 
 
-def interpolate_persons(frames, target_ns: int) -> list:
-    """Per person ID, interpolate between the nearest observations on each side of target_ns."""
-    tracks = defaultdict(list)
-    for f in sorted(window_frames(frames, target_ns), key=lambda f: f.ts_ns):
-        for p in f.persons:
-            tracks[p.person_id].append((f.ts_ns, p))
+def interpolate_persons(observations, target_ns: int, radius_ns: int) -> list:
+    """One interpolated person per stable ID bracketed within +-radius of target_ns, sorted by ID.
+
+    `observations` are finalized (ts_ns, MapPerson) pairs; target_ns must not be a measured timestamp.
+    """
+    tracks = {}
+    for ts_ns, person in sorted(observations, key=lambda o: o[0]):
+        if abs(ts_ns - target_ns) <= radius_ns and ts_ns != target_ns:
+            tracks.setdefault(person.person_id, []).append((ts_ns, person))
 
     persons = []
-    for person_id, track in tracks.items():
+    for person_id in sorted(tracks):
+        track = tracks[person_id]
         before = [obs for obs in reversed(track) if obs[0] < target_ns]  # nearest first
         after = [obs for obs in track if obs[0] > target_ns]
         if not before or not after:
             continue  # No one-sided extrapolation.
-
-        (t_left, left), (t_right, right) = before[0], after[0]
-        alpha = _alpha(t_left, t_right, target_ns)
-        persons.append(Person(
+        left, right = before[0][1], after[0][1]
+        person = MapPerson(
             person_id=person_id,
             score=(left.score + right.score) / 2.0,
-            bbox=_lerp(left.bbox, right.bbox, alpha),
-            joints=tuple(_interpolate_joint(i, before, after, target_ns) for i in range(len(left.joints))),
+            joints=tuple(_interpolate_joint(i, before, after, target_ns) for i in range(NUM_JOINTS)),
             connections=left.connections,
-            position=_lerp(left.position, right.position, alpha),
-        ))
+        )
+        if has_valid_joint(person):
+            persons.append(person)
     return persons
+
+
+def with_stable_ids(persons, ids) -> list:
+    """Persons renamed to their finalized stable IDs; None (dropped by collision resolution) removed."""
+    return [replace(p, person_id=pid) for p, pid in zip(persons, ids) if pid is not None]

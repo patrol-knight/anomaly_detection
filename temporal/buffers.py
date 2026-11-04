@@ -28,10 +28,16 @@ class RawTemporalBuffer:
             return True
 
     def prune(self) -> None:
+        """Drop frames older than latest - retention. A frame exactly at the cutoff is kept."""
         with self._lock:
             if self._frames:
                 cutoff = self._frames[-1].ts_ns - self._retention_ns
                 del self._frames[:bisect_left(self._frames, cutoff, key=_ts)]
+
+    def has_timestamp(self, ts_ns: int) -> bool:
+        with self._lock:
+            i = bisect_left(self._frames, ts_ns, key=_ts)
+            return i < len(self._frames) and self._frames[i].ts_ns == ts_ns
 
     def snapshot(self, start_ns: int, end_ns: int) -> tuple:
         """Immutable copy of frames with start_ns <= ts_ns <= end_ns."""

@@ -7,9 +7,9 @@ DISCONTINUITY_SEC = RAW_RETENTION_SEC
 DISCONTINUITY_NS = to_ns(DISCONTINUITY_SEC)
 
 
-def starts_new_segment(latest_ns: int | None, ts_ns: int) -> bool:
-    """True for the first frame, or after a source gap longer than DISCONTINUITY_SEC."""
-    return latest_ns is None or ts_ns - latest_ns > DISCONTINUITY_NS
+def starts_new_segment(latest_ns: int | None, ts_ns: int, discontinuity_ns: int = DISCONTINUITY_NS) -> bool:
+    """True for the first frame, or after a source gap longer than discontinuity_ns."""
+    return latest_ns is None or ts_ns - latest_ns > discontinuity_ns
 
 
 class TargetTimeline:

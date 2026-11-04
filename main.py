@@ -8,10 +8,13 @@ import argparse
 import yaml
 
 from transport import ZenohTransport, new_anomaly_id
-from anomaly_detection import AnomalyRegistry, LoiteringDetector, LyingDownDetector, TrespassingDetector, parse_restricted_zones
+from anomaly_detection import (
+    AnomalyRegistry, LoiteringDetector, LyingDownDetector, TrespassingDetector, parse_normalized_frame,
+    parse_restricted_zones,
+)
 from anomaly_detection import loitering, lying_down, trespassing
-from temporal import NormalizedFrameQueue, RawTemporalBuffer, TemporalResampler
-from temporal.frames import NS_PER_SEC, parse_frame
+from temporal import NormalizedFrameQueue, RawTemporalBuffer, ResamplerRouter, UnknownDeviceError, parse_resampler_config
+from temporal.frames import NS_PER_SEC, parse_map_frame
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config")
 DEFAULT_RESAMPLER_CONFIG = os.path.join(CONFIG_DIR, "temporal_resampler.yaml")
@@ -56,16 +59,16 @@ class Periodic(object):
 class DeviceDetectors(object):
     """One device's read-only normalized-frame history and its detectors. person_id is per device."""
 
-    def __init__(self, device_id: str, zones: dict) -> None:
-        # Normalized frames share the raw schema, so the resampler's timestamp-ordered buffer is reused.
+    def __init__(self, device_id: str, zones: dict, target_fps: int) -> None:
+        # History holds DetectorFrames (map-frame joints + derived XY) in the resampler's ordered buffer.
         self.history = RawTemporalBuffer(retention_sec=HISTORY_SEC)
         self.lying_down = Periodic(LyingDownDetector(device_id), lying_down.EVAL_HZ)
-        self.trespassing = Periodic(TrespassingDetector(device_id, zones), trespassing.EVAL_HZ)
+        self.trespassing = Periodic(TrespassingDetector(device_id, zones, target_fps), trespassing.EVAL_HZ)
         self.loitering = Periodic(LoiteringDetector(device_id), loitering.EVAL_HZ)
 
     def update(self, normalized_frame: dict) -> list:
         """Returns rising-edge events (for logging); the registry syncs against active_observations()."""
-        frame = parse_frame(normalized_frame)
+        frame = parse_normalized_frame(normalized_frame)
         self.history.append(frame)
         self.history.prune()
         lying_events = self.lying_down.run(self.history, frame.ts_ns)
@@ -102,11 +105,12 @@ def forget_silent_devices(last_seen: dict, devices: dict, registry: AnomalyRegis
 
 def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monotonic) -> None:
     """Main loop on a connected transport. Everything here runs on the caller's thread; `clock` is wall time."""
-    queue     = NormalizedFrameQueue(maxlen=config["queue_maxlen"])
+    settings  = parse_resampler_config(config)  # Fails at startup on a missing or invalid device entry.
+    queue     = NormalizedFrameQueue(maxlen=settings.queue_maxlen)
+    router    = ResamplerRouter(settings, queue)  # One independent resampler per configured device.
     registry  = AnomalyRegistry(new_id=new_anomaly_id)
     refresh   = Rate(1.0 / REFRESH_HZ)
     resolved  = Queue()                    # anomaly_ids pushed from Zenoh's thread, applied here
-    resamplers: dict[str, TemporalResampler] = {}
     devices: dict[str, DeviceDetectors] = {}
     last_seen: dict[str, float] = {}       # device_id -> clock() at its last raw frame
 
@@ -117,20 +121,30 @@ def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monoton
         # Before this frame is processed, so a device returning from silence can't revive old events.
         forget_silent_devices(last_seen, devices, registry, now)
         try:
-            device_id = raw_frame["device_id"]
-            if device_id not in resamplers:
-                resamplers[device_id] = TemporalResampler(device_id, config["target_fps"], queue)
-            resamplers[device_id].push(raw_frame)
-            last_seen[device_id] = now
-        except (KeyError, TypeError, ValueError) as exc:
-            print(f"[main] dropping malformed skeleton frame: {exc!r}")
+            parse_map_frame(raw_frame)  # Wire contract check only; the resampler parses it again.
+        except ValueError as exc:
+            print(f"[main] dropping malformed skeleton frame: {exc}")
             continue
+        try:
+            router.push(raw_frame)
+        except UnknownDeviceError as exc:
+            print(f"[main] rejecting skeleton frame: {exc}")
+            continue
+        except Exception as exc:  # Input already validated: this is a bug, not bad data.
+            print(f"[main] internal error in the temporal resampler for {raw_frame.get('device_id')!r}: {exc!r}")
+            raise
+        last_seen[raw_frame["device_id"]] = now
 
         for frame in queue.drain():
             device_id = frame["device_id"]
             if device_id not in devices:
-                devices[device_id] = DeviceDetectors(device_id, zones)
-            devices[device_id].update(frame)
+                devices[device_id] = DeviceDetectors(device_id, zones, settings.target_fps)
+            try:
+                devices[device_id].update(frame)
+            except Exception as exc:  # Normalized frames come from our own resampler: a bug either side.
+                print(f"[main] internal error in the detectors for {device_id!r} "
+                      f"at t={frame.get('timestamp')!r}: {exc!r}")
+                raise
             for key in registry.sync(device_id, devices[device_id].active_observations()):
                 payload = registry.payload(key)  # New event: publish now, not at the next refresh.
                 if publish(transport, payload):

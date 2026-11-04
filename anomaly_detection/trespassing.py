@@ -2,7 +2,7 @@ import math
 
 from temporal.frames import to_ns
 
-from .common import AnomalyEvent, forget_stale, make_event, tracks_by_person, update_active, vote_ratio
+from .common import AnomalyEvent, apply_decision, current_position, forget_stale, make_event, tracks_by_person
 
 # Algorithm hyperparameters. Not user-facing config.
 EVAL_HZ = 5.0
@@ -53,15 +53,23 @@ def point_in_polygon(x: float, y: float, polygon) -> bool:
 
 
 class TrespassingDetector(object):
-    def __init__(self, device_id: str, zones: dict) -> None:
+    def __init__(self, device_id: str, zones: dict, target_fps: int) -> None:
+        if not isinstance(target_fps, int) or isinstance(target_fps, bool) or target_fps <= 0:
+            raise ValueError(f"target_fps must be a positive int, got {target_fps!r}")
         self.device_id = device_id
         self.zones = zones
+        # Grid cells in one window (now - WINDOW_SEC, now] of the normalized stream: 40 at 20 FPS.
+        self.window_cells = round(WINDOW_SEC * target_fps)
         self.active: dict[int, AnomalyEvent] = {}  # person_id -> latest active observation
         self._first_seen_ns: dict[int, int] = {}
         self._last_seen_ns: dict[int, int] = {}
 
-    def in_restricted_zone(self, person) -> bool:
-        return any(point_in_polygon(person.position[0], person.position[1], p) for p in self.zones.values())
+    def in_restricted_zone(self, person) -> bool | None:
+        """Inside any zone; None when the person's map XY is unknown."""
+        if person.position is None:
+            return None
+        x, y = person.position
+        return any(point_in_polygon(x, y, p) for p in self.zones.values())
 
     def detect(self, history, now_ns: int) -> list:
         """Evaluate the last WINDOW_SEC of the shared history (read-only) at source time now_ns."""
@@ -70,13 +78,23 @@ class TrespassingDetector(object):
             self._last_seen_ns[person_id] = track[-1][0]
             if now_ns - self._first_seen_ns.setdefault(person_id, track[0][0]) < WINDOW_NS:
                 continue  # Not confirmed until a full WINDOW_SEC of history exists.
-            ratio = vote_ratio(track, self.in_restricted_zone)
-            ts_ns, person = track[-1]
-            event = make_event(ANOMALY_TYPE, self.device_id, person_id, ts_ns, person.position, ratio)
-            if update_active(self.active, person_id, event if ratio >= RATIO_THRESHOLD else None):
+            # One vote per grid cell of (now - WINDOW, now]; absent or unknown cells are never positive.
+            votes = [self.in_restricted_zone(person) for ts_ns, person in track if ts_ns > now_ns - WINDOW_NS]
+            if all(v is None for v in votes):
+                continue  # Position unknown for the whole window: no new alarm, and no evidence of leaving.
+            ratio = min(sum(v is True for v in votes), self.window_cells) / self.window_cells
+            event = apply_decision(
+                self.active, person_id, ratio >= RATIO_THRESHOLD,
+                lambda: self._event(person_id, track, now_ns, ratio),
+            )
+            if event is not None:
                 events.append(event)
 
         for person_id in forget_stale(self._last_seen_ns, now_ns):
             self.active.pop(person_id, None)
             self._first_seen_ns.pop(person_id, None)
         return events
+
+    def _event(self, person_id: int, track: list, now_ns: int, ratio: float) -> AnomalyEvent | None:
+        position = current_position(track, now_ns)
+        return None if position is None else make_event(ANOMALY_TYPE, self.device_id, person_id, now_ns, position, ratio)

@@ -188,8 +188,8 @@ sequenceDiagram
 ### 6.1 A single main loop
 
 [`transport/example.py`](../transport/example.py) is a complete, runnable
-version of this. The rule (bbox wider than tall) is only a placeholder; the
-point is the event bookkeeping around `publish_anomaly()`.
+version of this. The rule (every joint near the ground) is only a placeholder;
+the point is the event bookkeeping around `publish_anomaly()`.
 
 ```python
 REFRESH_SEC = DEGRADE_SEC / 3

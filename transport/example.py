@@ -3,8 +3,8 @@
 
     python3 -m transport.example --zenoh-router tcp/localhost:7447
 
-Flags anyone whose bbox is wider than tall as `lying_down`. The rule is only
-a placeholder; the point is the bookkeeping around publish_anomaly():
+Flags anyone with every joint below LYING_MAX_HEIGHT_M as `lying_down`. The
+rule is only a placeholder; the point is the bookkeeping around publish_anomaly():
 
 - one anomaly_id per event, created by the detector when the event starts;
 - the event is refreshed (same id, every field) while it lasts;
@@ -24,6 +24,7 @@ CONFIRM_SEC = 1.0                # the condition must hold this long (source tim
 LOST_SEC = 2.0                   # the event ends after this long (wall clock) without the condition
 DEGRADE_SEC = 15.0               # grace period sent with every message
 REFRESH_SEC = DEGRADE_SEC / 3.0  # refresh well inside the grace period (wall clock)
+LYING_MAX_HEIGHT_M = 0.6         # map-frame Z no joint may exceed while lying down
 
 
 @dataclass
@@ -38,10 +39,19 @@ class Event:
     last_published_at: float = 0.0    # wall clock
 
 
+def valid_joints(person: dict) -> list:
+    """Joints are map-frame [x, y, z, confidence]; XYZ is null without depth."""
+    return [joint for joint in person["joints"] if None not in joint[:3]]
+
+
 def is_lying(person: dict) -> bool:
-    _, _, width, height = person["bbox"]
-    x, y = person["position"]
-    return width > height and x is not None and y is not None
+    joints = valid_joints(person)
+    return bool(joints) and max(joint[2] for joint in joints) < LYING_MAX_HEIGHT_M
+
+
+def ground_position(person: dict) -> tuple[float, float]:
+    joints = valid_joints(person)
+    return sum(j[0] for j in joints) / len(joints), sum(j[1] for j in joints) / len(joints)
 
 
 class EventTracker(object):
@@ -66,7 +76,7 @@ class EventTracker(object):
             if not is_lying(person):
                 continue
             key = (frame["device_id"], person["person_id"])
-            x, y = person["position"]
+            x, y = ground_position(person)
             event = self._events.get(key)
             if event is None:
                 event = Event(frame["device_id"], frame["timestamp"], x, y, person["score"], now)

@@ -317,10 +317,13 @@ detection side changes when it starts replying.
 ## 7. Threading
 
 - `publish_anomaly()`, `device_state()`, `device_states()` and
-  `fetch_geofences()` can be called from any thread.
+  `fetch_geofences()` can be called from any of your threads.
 - Callbacks (`on_anomaly_resolved`, `on_device_state`) run on Zenoh's threads:
   keep them short. An exception raised in a callback is logged and doesn't stop
   later messages.
+- Never call `fetch_geofences()` from a callback. The reply can't arrive while
+  the callback holds Zenoh's thread, so the call waits for the whole timeout and
+  returns the last known zones. Do it on your own thread instead.
 - Anything a callback shares with your other threads needs a lock or a queue.
 
 ## 8. Examples

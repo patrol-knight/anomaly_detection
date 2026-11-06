@@ -1,7 +1,8 @@
 # Experiment
 
-Fake anomaly source for end-to-end testing. It watches IoT tower states on and simulates anomaly events near the towers, so you can
-test `mission_manager`'s anomaly handling without a real detector.
+Fake anomaly source for end-to-end testing. It reads the state of every device,
+IoT and robot, and simulates anomaly events near them, so you can test
+`mission_manager`'s anomaly handling without a real detector.
 
 ```bash
 python3 -m experiment.experiment [args]
@@ -16,14 +17,16 @@ python3 -m experiment.experiment [args]
 
   | Action | Effect |
   |---|---|
-  | `create` | New anomaly near a random tower (skipped at `--max-live`) |
-  | `move` | Move a live anomaly by up to `--move-m` per axis |
+  | `create` | New anomaly near a random device (skipped at `--max-live`) |
   | `confidence` | New random confidence |
-  | `types` | New random set of types |
+  | `types` | New random set of one or two types |
   | `degrade` | New random `degrade_sec` |
   | `stop` | Stop refreshing it, so it degrades naturally on `mission_manager` |
 
   Actions that need a live anomaly create one instead when there is none.
+- **Devices**: a new anomaly goes near a device whose state arrived in the last
+  5 seconds and that has a pose, so a robot that isn't localized is skipped. An
+  anomaly already live stays where it is.
 - **Resolve**: when the operator verifies or dismisses an anomaly on
   `mission_manager`, its id is never published again (unless
   `--ignore-resolve`).
@@ -46,17 +49,16 @@ stateDiagram-v2
 |---|---|---|
 | `--zenoh-router` | `tcp/localhost:7447` | Router endpoint |
 | `--once` | off | One anomaly, kept alive until resolved or Ctrl+C |
-| `--actions` | all | Comma-separated actions to enable, e.g. `create,move` |
+| `--actions` | all | Comma-separated actions to enable, e.g. `create,stop` |
 | `--interval-sec` | `10` | Delay between random actions |
 | `--max-live` | `3` | Max anomalies being refreshed at once |
-| `--range-m` | `3.0` | Max distance from the tower |
-| `--fov-deg` | `90` | Sector width around the tower's yaw (`360` = all around) |
-| `--move-m` | `1.0` | Max step per axis for `move` |
+| `--range-m` | `3.0` | Max distance from the device |
+| `--fov-deg` | `90` | Sector width around the device's yaw (`360` = all around) |
 | `--min-confidence` | `0.6` | Lower bound of random confidence |
 | `--max-confidence` | `0.99` | Upper bound of random confidence |
 | `--min-degrade-sec` | `15` | Lower bound of random `degrade_sec` |
 | `--max-degrade-sec` | `60` | Upper bound of random `degrade_sec` |
-| `--wait-timeout-sec` | `10` | How long to wait for the first tower state |
+| `--wait-timeout-sec` | `10` | How long to wait for the first localized device |
 | `--seed` | none | Random seed, for a reproducible scene |
 | `--stop-after-sec` | none | Stop refreshing each anomaly this long after it was created |
 | `--ignore-resolve` | off | Keep refreshing resolved anomalies, as if their feedback was lost |

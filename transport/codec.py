@@ -4,7 +4,7 @@ ZenohTransport keep getting and passing the same plain dicts."""
 
 import json
 
-from .messages import AnomalyFeedback, AnomalyState
+from .messages import AnomalyFeedback, AnomalyState, DeviceState, Geofences
 
 
 def encode_anomaly_state(fields: dict) -> tuple[bytes, dict]:
@@ -21,6 +21,16 @@ def decode_skeleton(data: bytes) -> dict:
     if not isinstance(frame, dict):
         raise ValueError(f"expected a JSON object, got {type(frame).__name__}")
     return frame
+
+
+def decode_device_state(data: bytes) -> dict:
+    """Raises ValueError if a required field is missing or malformed."""
+    return DeviceState.model_validate_json(data).model_dump()
+
+
+def decode_geofences(data: bytes) -> dict:
+    """Raises ValueError if any part of the zone set is invalid."""
+    return Geofences.model_validate_json(data).model_dump(mode="json")
 
 
 def decode_anomaly_feedback(data: bytes) -> dict:

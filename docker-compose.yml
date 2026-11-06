@@ -14,5 +14,9 @@ services:
     network_mode: host
     environment:
       - ZENOH_ROUTER=${ZENOH_ROUTER:-tcp/localhost:7447}
+    volumes:
+      # A directory, not the single file: ZenohTransport replaces geofences.yaml
+      # with a rename, and zones from mission_manager must outlive the container.
+      - ./config:/app/config
     command: ["main.py"]
     restart: unless-stopped

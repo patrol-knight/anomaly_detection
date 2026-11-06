@@ -44,3 +44,37 @@ class AnomalyFeedback(BaseModel):
     anomaly_id: str
     resolution: str  # known values: "true_positive", "false_positive"
     resolved_at: float
+
+
+class DevicePose(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False, extra="allow")
+
+    frame_id: Literal["map"] = "map"
+    x: float
+    y: float
+    yaw: float
+
+
+# Payload on devices/{device_id}/state -- lenient, so fields the bridge adds
+# later are kept. Only what a detector relies on is required.
+class DeviceState(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False, extra="allow")
+
+    device_id: str          = Field(min_length=1)
+    pose: DevicePose | None  # None while a robot isn't localized.
+    timestamp: float
+
+
+class GeofenceZone(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    frame_id: Literal["map"]        = "map"
+    polygon: list[tuple[float, float]] = Field(min_length=3)
+
+
+# Reply to a query on geofences/restricted_zones, and config/geofences.yaml:
+# the full set of zones. An empty set is valid and means no restricted zones.
+class Geofences(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    restricted_zones: dict[str, GeofenceZone]

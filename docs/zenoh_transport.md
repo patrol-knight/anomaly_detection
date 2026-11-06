@@ -46,6 +46,7 @@ with ZenohTransport(router="tcp/localhost:7447") as transport:
 | `router` | `tcp/localhost:7447` | Zenoh router (`zenohd`) endpoint |
 | `mode` | `client` | Zenoh session mode, normally left as is |
 | `max_queue` | `128` | Ring buffer size for `subscribe_skeletons()` |
+| `geofence_path` | `None` | Restricted-zones YAML file. Set it to enable section 5 |
 
 Every other method raises `RuntimeError` if called before `connect()`.
 
@@ -173,19 +174,103 @@ sequenceDiagram
   lost. `mission_manager` ignores refreshes of resolved anomalies, so this
   is safe.
 
-## 5. Threading
+## 5. Reading device location
 
-- `publish_anomaly()` can be called from any thread.
-- Callbacks (`on_skeleton`, `on_anomaly_resolved`) run on Zenoh's threads.
+The transport caches the latest `devices/{device_id}/state` of every device
+from `connect()` on, so a main loop can read it without a thread hand-off:
+
+```python
+transport.device_state("iot-01")                   # dict | None
+transport.device_state("iot-01", max_age_sec=2.0)  # None once the state is too old
+transport.device_states()                          # {device_id: dict}
+
+transport.on_device_state(callback, device_id="*") # callback(state: dict)
+```
+
+```python
+{
+    "device_id": "iot-01",
+    "pose": {"frame_id": "map", "x": -50.0, "y": 65.0, "yaw": 0.0},
+    "timestamp": 1793721600.125,
+    # ... plus every other field the bridge sends
+}
+```
+
+- `pose` is `None` while a robot isn't localized, so check it before reading
+  `x`, `y` or `yaw`. The device is still online and its other fields are valid.
+- The cache keeps a device's last state after it goes offline. Pass
+  `max_age_sec` wherever an old pose would be wrong.
+- A state with a missing or malformed `device_id`, `pose` or `timestamp` is
+  logged and dropped. `pose: null` is valid.
+
+## 6. Reading geofences
+
+Pass `geofence_path` to read restricted zones from that file and keep them in
+step with `mission_manager`:
+
+```python
+updates = Queue()
+transport = ZenohTransport(router=router, geofence_path="config/geofences.yaml")
+transport.connect()                     # Raises if the file is missing or invalid
+transport.on_geofences(updates.put)     # Register first, so no update is missed
+zones = parse_restricted_zones(transport.geofences())
+
+# In the main loop:
+while not updates.empty():
+    zones = parse_restricted_zones(updates.get_nowait())
+```
+
+Both `geofences()` and the callback give the file's shape:
+
+```python
+{"updated_at": 1759665600.0, "restricted_zones": {"zone_1": {"frame_id": "map", "polygon": [[1.0, -1.0], ...]}}}
+```
+
+- Without `mission_manager`, the zones in the file stay in effect.
+- An accepted update replaces the file, so it survives a restart. The file's
+  comments are replaced by a short header.
+- An invalid update is logged and rejected as a whole; the previous zones stay
+  in effect.
+- An update whose `updated_at` isn't newer than the current one is ignored.
+- `restricted_zones: {}` is valid: the operator removed every zone.
+
+### What `mission_manager` has to do
+
+Nothing above needs to change when `mission_manager` starts sending zones:
+
+- Publish the **full** zone set on `geofences/restricted_zones` on every
+  change, and once at startup.
+- Declare a queryable on the same key that replies with the current set, for an
+  anomaly detection process that starts later.
+- `updated_at` is required, in epoch seconds, and must grow with every change.
+
+```json
+{
+  "updated_at": 1759665600.0,
+  "restricted_zones": {
+    "zone_1": {
+      "frame_id": "map",
+      "polygon": [[1.0, -1.0], [3.0, -1.0], [3.0, 1.0], [1.0, 1.0]]
+    }
+  }
+}
+```
+
+## 7. Threading
+
+- `publish_anomaly()`, `device_state()`, `device_states()` and `geofences()`
+  can be called from any thread.
+- Callbacks (`on_skeleton`, `on_anomaly_resolved`, `on_device_state`,
+  `on_geofences`) run on Zenoh's threads.
   An exception raised in a callback is logged and doesn't stop later
   messages.
 - Anything a callback shares with your other threads needs a lock or a
   queue.
 
 
-## 6. Examples
+## 8. Examples
 
-### 6.1 A single main loop
+### 8.1 A single main loop
 
 [`transport/example.py`](../transport/example.py) is a complete, runnable
 version of this. The rule (every joint near the ground) is only a placeholder;
@@ -228,7 +313,7 @@ for frame in transport.subscribe_skeletons():
     forget_events_not_seen_for(events, LOST_SEC, now)   # ended: stop refreshing, drop its id from resolved_ids
 ```
 
-### 6.2 Per-device workers
+### 8.2 Per-device workers
 
 With one shared `subscribe_skeletons()` buffer, a busy device can push
 another device's frames out. To isolate devices, give each one its own queue

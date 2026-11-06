@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal end-to-end use of ZenohTransport -- see docs/zenoh_transport.md §7.
+"""Minimal end-to-end use of ZenohTransport -- see docs/zenoh_transport.md §8.
 
     python3 -m transport.example --zenoh-router tcp/localhost:7447
 

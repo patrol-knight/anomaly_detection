@@ -7,6 +7,8 @@ The JSON formats exchanged around Anomaly Detection:
 2. **Anomaly state**: what Anomaly Detection publishes for the backend, and
    **anomaly feedback**: what the backend sends back when the operator
    resolves an anomaly.
+3. **Device state**: each device's latest pose, from the bridge node.
+4. **Geofences**: the restricted zones, from the backend.
 
 ```mermaid
 flowchart LR
@@ -19,6 +21,8 @@ flowchart LR
     BR -->|"skeleton frame"| AD
     AD -->|"anomaly state"| BE
     BE -->|"anomaly feedback"| AD
+    BR -->|"device state"| AD
+    BE -->|"geofences"| AD
     SD -.->|"dump to JSON"| AD
 ```
 
@@ -26,54 +30,49 @@ flowchart LR
 
 ### 1.1 ROS2 topic (source)
 
-The skeleton detection node publishes the topic `/skeleton_detection/frame` as `patrolknight_msgs/msg/SkeletonFrame` once per processed input frame, and the zenoh bridge node subscribes to it and turns it into zenoh topics:
+The skeleton detection node publishes the topic `/skeleton_detection/frame` as `patrolknight_msgs/msg/SkeletonFrame3D` once per processed input frame, and the zenoh bridge node subscribes to it and turns it into zenoh topics:
 
 ```sh
-# SkeletonFrame.msg
+# SkeletonFrame3D.msg
 std_msgs/Header header
 int32 frame_index
-float64 timestamp
-PersonSkeleton[] persons
+PersonSkeleton3D[] persons
 
-# PersonSkeleton.msg
+# PersonSkeleton3D.msg
 int32 person_id
 float32 score
-float32[4] bbox
-float32[] joints
+float32[68] joints_xyzc
 int32[] connections
-geometry_msgs/Point position
-float32 depth
 ```
 
-In `PersonSkeleton.msg`:
-- `bbox` is the boundary box `[x, y, w, h]` of the person in image pixels. It is not clipped, so it can extend past the image edge.
-- `joints` is 17 COCO keypoints flattened into one array as consecutive `[x, y, confidence]` triples (51 floats).
-- `connections` is 19 joint-index pairs flattened the same way (38 ints), always the same fixed set per frame.
-- `position` is the person's 3D point in meters in the **camera colour optical frame** (`x` right, `y` down, `z` forward), not the map frame. All three are `NaN` when depth is unavailable for that person (no depth stream, no valid depth reading at the person's confident keypoints, or bbox fully outside the image). The person is still published in that case.
-- `depth` is the Euclidean camera-to-person distance in meters, `NaN` when unavailable.
+In `PersonSkeleton3D.msg`:
+- `joints_xyzc` is 17 COCO joints flattened into one array as consecutive `[X, Y, Z, confidence]` values (68 floats). `X`, `Y`, `Z` are meters in the **camera colour optical frame** (`x` right, `y` down, `z` forward), not the map frame. All three are `NaN` when the joint has no usable position: its confidence is below the threshold, or it has no valid depth reading. `confidence` always keeps the original joint score.
+- `connections` is 19 joint-index pairs flattened into one array (38 ints), always the same fixed set per frame.
+
+Only tracked persons are published. A frame with no persons is valid.
 
 ### 1.2 JSON format
 
-This is what the bridge node hands to Anomaly Detection (same shape read
-back from a dumped file for offline testing) — the ROS2 arrays above
-reshaped into nested per-joint/per-pair arrays, with `device_id` added.
-The bridge converts `position` from the camera optical frame into the
-map frame `[x, y]` using the camera mounting offset and the device pose.
-Anomaly Detection uses `persons[].position` as the anomaly's `x`/`y`.
+This is what the bridge node hands to Anomaly Detection on
+`devices/{device_id}/skeleton` (same shape read back from a dumped file for
+offline testing): the ROS2 arrays above reshaped into nested per-joint/per-pair
+arrays, with `device_id` added. The bridge transforms every joint from the
+camera optical frame into the map frame using the camera mounting offset and
+the device pose. Anomaly Detection derives a person's map position from the
+joints. While a device has no valid pose, the bridge drops its frames, so
+nothing arrives on this key.
 
 ```json
 {
   "device_id": "iot-01",
-  "timestamp": 1725000000.123,
+  "timestamp": 1793721600.125,
   "frame_index": 42,
   "persons": [
     {
-      "person_id": 0,
-      "score": 0.91,
-      "bbox": [120.0, 80.0, 60.0, 140.0],
-      "joints": [[130.2, 95.1, 0.93], [0.0, 0.0, 0.0], "... 17 total"],
-      "connections": [[15, 13], [13, 11], "... 19 total"],
-      "position": [0.0, 0.0]
+      "person_id": 7,
+      "score": 0.96,
+      "joints": [[4.23, 1.88, 1.64, 0.97], [null, null, null, 0.91], "... 17 total"],
+      "connections": [[15, 13], [13, 11], "... 19 total"]
     }
   ]
 }
@@ -86,10 +85,8 @@ Anomaly Detection uses `persons[].position` as the anomaly's `x`/`y`.
 | `frame_index` | frame counter |
 | `persons[].person_id` | tracker ID, stable while tracked |
 | `persons[].score` | detection confidence |
-| `persons[].bbox` | `[x, y, w, h]` in image pixels, always present |
-| `persons[].joints` | 17 `[x, y, confidence]` COCO keypoints |
+| `persons[].joints` | 17 COCO joints as `[X, Y, Z, confidence]`, map frame, meters. `Z` is the height above the ground. `X`, `Y`, `Z` are all `null` when the joint has no usable position, and `confidence` is kept |
 | `persons[].connections` | 19 `[i, j]` joint-index pairs (fixed, always the same) |
-| `persons[].position` | `[x, y]` map-frame location in meters, source of the anomaly's `x`/`y`. `[null, null]` when depth was unavailable for this person |
 
 This is the same shape either way — live over the bridge, or read back from
 a dumped JSON file for testing without a live pipeline running.
@@ -167,3 +164,88 @@ Published by the backend when the operator verifies or dismisses an anomaly.
 
 After a resolution, Anomaly Detection stops publishing that id. Delivery is
 best-effort, so the backend also ignores refreshes of resolved anomalies.
+
+## 3. Device state
+
+```
+devices/{device_id}/state   Bridge node -> Anomaly Detection, backend
+```
+
+Published by the bridge node. Anomaly Detection reads each device's latest
+pose from it.
+
+An IoT device has a fixed pose, and no battery or speed:
+
+```json
+{
+  "device_id": "iot-01",
+  "type": "iot",
+  "pose": {"frame_id": "map", "x": -50.0, "y": 65.0, "yaw": 0.0},
+  "timestamp": 1793721600.125,
+  "battery": null,
+  "speed": null,
+  "status": {"fov_deg": 69.0, "fov_range_m": 15.0}
+}
+```
+
+A robot that isn't localized has `pose: null`:
+
+```json
+{
+  "device_id": "husky-01",
+  "type": "robot",
+  "pose": null,
+  "timestamp": 1793721600.125,
+  "battery": 87.0,
+  "speed": 0.0,
+  "status": {"state": "notready", "mode": null, "reason": "status_stale", "goal_id": null}
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `device_id` | Must match the `{device_id}` in the key |
+| `type` | `"robot"` or `"iot"` |
+| `pose` | `frame_id` is always `"map"`, `x`, `y` in meters, `yaw` in radians. `null` until a robot is localized, and when its localization goes stale |
+| `timestamp` | Epoch seconds |
+| `battery` | Percent from 0 to 100, `null` when unknown or on an IoT device |
+| `speed` | m/s, negative when driving backwards, `null` when unknown or on an IoT device |
+| `status.state`, `.mode`, `.reason`, `.goal_id` | Robot only. `state` is `notready`, `ready`, `navigating`, `arrived` or `failure`. The other three are `null` when empty |
+| `status.fov_deg`, `.fov_range_m` | Camera field of view, only when the device configures it |
+
+Anomaly Detection requires `device_id`, `pose` and `timestamp`, and keeps any
+other fields as they are.
+
+## 4. Geofences
+
+```
+geofences/restricted_zones   backend -> Anomaly Detection
+```
+
+Published by the backend with the **full** zone set, on every change and once
+at startup. The backend also answers queries on the same key with the current
+set, so an Anomaly Detection process that starts later gets it. Without the
+backend, Anomaly Detection uses `config/geofences.yaml`, which has the same
+shape and is replaced by every accepted update.
+
+```json
+{
+  "updated_at": 1759665600.0,
+  "restricted_zones": {
+    "zone_1": {
+      "frame_id": "map",
+      "polygon": [[1.0, -1.0], [3.0, -1.0], [3.0, 1.0], [1.0, 1.0]]
+    }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `updated_at` | Epoch seconds, must grow with every change. A message that isn't newer than the current zones is ignored |
+| `restricted_zones` | Zone ID to zone. An empty object means the operator removed every zone |
+| `restricted_zones.*.frame_id` | Always `"map"` |
+| `restricted_zones.*.polygon` | At least 3 finite `[x, y]` vertices, meters |
+
+An invalid message is rejected as a whole, and the previous zones stay in
+effect.

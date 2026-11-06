@@ -328,8 +328,9 @@ detection side changes when it starts replying.
 ### 8.1 A single main loop
 
 [`transport/example.py`](../transport/example.py) is a complete, runnable
-version of this. The rule (every joint near the ground) is only a placeholder;
-the point is the event bookkeeping around `publish_anomaly()`.
+version of this, which also uses `fetch_geofences()` and `device_state()`. The
+rules (every joint near the ground, inside a restricted zone) are only
+placeholders; the point is the event bookkeeping around `publish_anomaly()`.
 
 ```python
 REFRESH_SEC = DEGRADE_SEC / 3

@@ -72,16 +72,9 @@ class GeofenceZone(BaseModel):
     polygon: list[tuple[float, float]] = Field(min_length=3)
 
 
-# Payload on geofences/restricted_zones: the full set of zones, never a diff.
-# An empty set is valid and means the operator removed every zone.
+# Reply to a query on geofences/restricted_zones, and config/geofences.yaml:
+# the full set of zones. An empty set is valid and means no restricted zones.
 class Geofences(BaseModel):
-    model_config = ConfigDict(allow_inf_nan=False, extra="allow")
+    model_config = ConfigDict(allow_inf_nan=False)
 
-    updated_at: float = Field(gt=0.0)
     restricted_zones: dict[str, GeofenceZone]
-
-
-# config/geofences.yaml: hand-written files have no updated_at, so any update
-# from mission_manager replaces them.
-class LocalGeofences(Geofences):
-    updated_at: float = Field(default=0.0, ge=0.0)

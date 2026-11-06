@@ -1,66 +1,47 @@
-# ROS2/Zenoh Topics Format
+# Zenoh Topics Format
 
-The JSON formats exchanged around Anomaly Detection:
+The Zenoh topics around Anomaly Detection. Every payload is JSON.
 
-1. **Skeleton frame**: what the bridge node hands to Anomaly Detection
-   (same shape gets dumped to a JSON file for offline testing).
-2. **Anomaly state**: what Anomaly Detection publishes for the backend, and
-   **anomaly feedback**: what the backend sends back when the operator
-   resolves an anomaly.
-3. **Device state**: each device's latest pose, from the bridge node.
-4. **Geofences**: the restricted zones, from the backend.
+| Key | Type | From | To |
+|---|---|---|---|
+| `devices/{device_id}/skeleton` | Publish | zenoh_bridge | Anomaly Detection |
+| `devices/{device_id}/state` | Publish | zenoh_bridge | Anomaly Detection, mission_manager |
+| `anomalies/{anomaly_id}/state` | Publish | Anomaly Detection | mission_manager |
+| `anomalies/{anomaly_id}/feedback` | Publish | mission_manager | Anomaly Detection |
+| `geofences/restricted_zones` | Query | Anomaly Detection asks | mission_manager replies |
+
+Each key has exactly one writer.
 
 ```mermaid
 flowchart LR
-    SD["Skeleton Detection<br/>ROS2 Node"]
-    BR["Bridge Node"]
+    BR["zenoh_bridge"]
     AD["Anomaly Detection"]
-    BE["Backend"]
+    MM["mission_manager"]
 
-    SD -->|"ROS2 Topic"| BR
-    BR -->|"skeleton frame"| AD
-    AD -->|"anomaly state"| BE
-    BE -->|"anomaly feedback"| AD
-    BR -->|"device state"| AD
-    BE -->|"geofences"| AD
-    SD -.->|"dump to JSON"| AD
+    BR -->|"devices/{device_id}/skeleton"| AD
+    BR -->|"devices/{device_id}/state"| AD
+    BR -->|"devices/{device_id}/state"| MM
+    AD -->|"anomalies/{anomaly_id}/state"| MM
+    MM -->|"anomalies/{anomaly_id}/feedback"| AD
+    AD -.->|"query geofences/restricted_zones"| MM
+    MM -.->|"reply: full zone set"| AD
 ```
 
-## 1. Skeleton Detection
+## 1. Skeleton frame
 
-### 1.1 ROS2 topic (source)
+### 1.1 Key
 
-The skeleton detection node publishes the topic `/skeleton_detection/frame` as `patrolknight_msgs/msg/SkeletonFrame3D` once per processed input frame, and the zenoh bridge node subscribes to it and turns it into zenoh topics:
-
-```sh
-# SkeletonFrame3D.msg
-std_msgs/Header header
-int32 frame_index
-PersonSkeleton3D[] persons
-
-# PersonSkeleton3D.msg
-int32 person_id
-float32 score
-float32[68] joints_xyzc
-int32[] connections
+```
+devices/{device_id}/skeleton   zenoh_bridge -> Anomaly Detection
 ```
 
-In `PersonSkeleton3D.msg`:
-- `joints_xyzc` is 17 COCO joints flattened into one array as consecutive `[X, Y, Z, confidence]` values (68 floats). `X`, `Y`, `Z` are meters in the **camera colour optical frame** (`x` right, `y` down, `z` forward), not the map frame. All three are `NaN` when the joint has no usable position: its confidence is below the threshold, or it has no valid depth reading. `confidence` always keeps the original joint score.
-- `connections` is 19 joint-index pairs flattened into one array (38 ints), always the same fixed set per frame.
-
-Only tracked persons are published. A frame with no persons is valid.
+Published once per processed camera frame. A frame with no persons is valid.
+While a device has no valid pose, the bridge drops its frames, so nothing
+arrives on this key.
 
 ### 1.2 JSON format
 
-This is what the bridge node hands to Anomaly Detection on
-`devices/{device_id}/skeleton` (same shape read back from a dumped file for
-offline testing): the ROS2 arrays above reshaped into nested per-joint/per-pair
-arrays, with `device_id` added. The bridge transforms every joint from the
-camera optical frame into the map frame using the camera mounting offset and
-the device pose. Anomaly Detection derives a person's map position from the
-joints. While a device has no valid pose, the bridge drops its frames, so
-nothing arrives on this key.
+The same shape is used for a dumped JSON file when testing offline.
 
 ```json
 {
@@ -80,31 +61,29 @@ nothing arrives on this key.
 
 | Field | Meaning |
 |---|---|
-| `device_id` | which device this came from |
-| `timestamp` | epoch seconds |
-| `frame_index` | frame counter |
-| `persons[].person_id` | tracker ID, stable while tracked |
-| `persons[].score` | detection confidence |
-| `persons[].joints` | 17 COCO joints as `[X, Y, Z, confidence]`, map frame, meters. `Z` is the height above the ground. `X`, `Y`, `Z` are all `null` when the joint has no usable position, and `confidence` is kept |
-| `persons[].connections` | 19 `[i, j]` joint-index pairs (fixed, always the same) |
+| `device_id` | Which device this came from |
+| `timestamp` | Frame capture time, epoch seconds |
+| `frame_index` | Frame counter |
+| `persons[].person_id` | Tracker ID, stable while tracked and unique per device only |
+| `persons[].score` | Detection confidence |
+| `persons[].joints` | 17 COCO joints as `[X, Y, Z, confidence]`. `X`, `Y`, `Z` are map-frame meters, and `Z` is the height above the ground. `X`, `Y`, `Z` are all `null` when the joint has no usable position, and `confidence` is kept |
+| `persons[].connections` | 19 `[i, j]` joint-index pairs, always the same |
 
-This is the same shape either way — live over the bridge, or read back from
-a dumped JSON file for testing without a live pipeline running.
+There is no per-person position: Anomaly Detection derives it from the joints.
+The bridge uses the latest device pose for the map transform, so on a moving
+robot the joints can lag behind the capture time.
 
 ## 2. Anomalies
 
 ```
-anomalies/{anomaly_id}/state      Anomaly Detection -> backend
-anomalies/{anomaly_id}/feedback   backend -> Anomaly Detection
+anomalies/{anomaly_id}/state      Anomaly Detection -> mission_manager
+anomalies/{anomaly_id}/feedback   mission_manager -> Anomaly Detection
 ```
-
-Each key has exactly one writer.
 
 ### 2.1 Anomaly state
 
-Published by Anomaly Detection. The first message for an `anomaly_id`
-creates the anomaly. Every later message with the same id refreshes it, and
-carries every field again.
+The first message for an `anomaly_id` creates the anomaly. Every later message
+with the same id refreshes it, and carries every field again.
 
 ```json
 {
@@ -124,29 +103,29 @@ carries every field again.
 | Field | Meaning |
 |---|---|
 | `anomaly_id` | UUID4, the same for the whole event |
-| `types` | Non-empty list of `"lying_down"`, `"loitering"`, `"trespassing"`, no duplicates. One event with several types is **one** anomaly. Each refresh sends the full current list. |
+| `types` | Non-empty list of `"lying_down"`, `"loitering"`, `"trespassing"`, no duplicates. One event with several types is **one** anomaly. Each refresh sends the full current list |
 | `x`, `y` | Map-frame position in meters, finite (never `null` / `NaN`) |
 | `frame_id` | Always `"map"` |
 | `confidence` | 0 to 1 |
-| `source_device_id` | Device whose stream showed the event. Doesn't change on refresh. |
-| `detected_at` | Unix epoch seconds when the event started. Doesn't change on refresh. |
-| `updated_at` | Unix epoch seconds when this message was published |
-| `degrade_sec` | Grace period: how long the backend keeps the anomaly after this message if no refresh follows. Chosen by Anomaly Detection, > 0. |
+| `source_device_id` | Device whose stream showed the event. Doesn't change on refresh |
+| `detected_at` | Epoch seconds when the event started. Doesn't change on refresh |
+| `updated_at` | Epoch seconds when this message was published |
+| `degrade_sec` | Grace period: how long mission_manager keeps the anomaly after this message if no refresh follows. Chosen by Anomaly Detection, > 0 |
 
-**Lifetime.** The backend keeps an anomaly until
+**Lifetime.** mission_manager keeps an anomaly until
 
 ```
 expires_at = max(previous_expires_at, receive_time + degrade_sec)
 ```
 
-`receive_time` is when the backend receives the message, so device clock
-differences don't matter. Refreshes only ever extend the lifetime. There is
-no "end" message: when refreshes stop, the anomaly degrades on its own. An
-anomaly under investigation by a robot is never removed by expiry.
+`receive_time` is when mission_manager receives the message, so device clock
+differences don't matter. Refreshes only ever extend the lifetime. There is no
+"end" message: when refreshes stop, the anomaly degrades on its own. An anomaly
+under investigation by a robot is never removed by expiry.
 
 ### 2.2 Anomaly feedback
 
-Published by the backend when the operator verifies or dismisses an anomaly.
+Published by mission_manager when the operator verifies or dismisses an anomaly.
 
 ```json
 {
@@ -158,21 +137,18 @@ Published by the backend when the operator verifies or dismisses an anomaly.
 
 | Field | Meaning |
 |---|---|
-| `anomaly_id` | The resolved anomaly |
-| `resolution` | `"true_positive"` or `"false_positive"`.|
-| `resolved_at` | Unix epoch seconds |
+| `anomaly_id` | The resolved anomaly. Must match the `{anomaly_id}` in the key |
+| `resolution` | `"true_positive"` or `"false_positive"` |
+| `resolved_at` | Epoch seconds |
 
 After a resolution, Anomaly Detection stops publishing that id. Delivery is
-best-effort, so the backend also ignores refreshes of resolved anomalies.
+best-effort, so mission_manager also ignores refreshes of resolved anomalies.
 
 ## 3. Device state
 
 ```
-devices/{device_id}/state   Bridge node -> Anomaly Detection, backend
+devices/{device_id}/state   zenoh_bridge -> Anomaly Detection, mission_manager
 ```
-
-Published by the bridge node. Anomaly Detection reads each device's latest
-pose from it.
 
 An IoT device has a fixed pose, and no battery or speed:
 
@@ -219,18 +195,16 @@ other fields as they are.
 ## 4. Geofences
 
 ```
-geofences/restricted_zones   backend -> Anomaly Detection
+geofences/restricted_zones   Anomaly Detection queries, mission_manager replies
 ```
 
-Published by the backend with the **full** zone set, on every change and once
-at startup. The backend also answers queries on the same key with the current
-set, so an Anomaly Detection process that starts later gets it. Without the
-backend, Anomaly Detection uses `config/geofences.yaml`, which has the same
-shape and is replaced by every accepted update.
+Nothing is published on this key. mission_manager declares a queryable, and
+replies with the **full** zone set whenever Anomaly Detection asks. Without
+mission_manager there is no reply, and Anomaly Detection keeps using
+`config/geofences.yaml`, which has the same shape.
 
 ```json
 {
-  "updated_at": 1759665600.0,
   "restricted_zones": {
     "zone_1": {
       "frame_id": "map",
@@ -242,10 +216,9 @@ shape and is replaced by every accepted update.
 
 | Field | Meaning |
 |---|---|
-| `updated_at` | Epoch seconds, must grow with every change. A message that isn't newer than the current zones is ignored |
-| `restricted_zones` | Zone ID to zone. An empty object means the operator removed every zone |
+| `restricted_zones` | Zone ID to zone. An empty object means there are no restricted zones |
 | `restricted_zones.*.frame_id` | Always `"map"` |
 | `restricted_zones.*.polygon` | At least 3 finite `[x, y]` vertices, meters |
 
-An invalid message is rejected as a whole, and the previous zones stay in
+An invalid reply is rejected as a whole, and the last known zones stay in
 effect.

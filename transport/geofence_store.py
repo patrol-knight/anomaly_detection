@@ -1,13 +1,13 @@
 """The local copy of the restricted zones: a YAML file with the same shape as
-the Zenoh payload, so anomaly detection still has zones without mission_manager."""
+the Zenoh reply, so anomaly detection still has zones without mission_manager."""
 
 import os
 
 import yaml
 
-from .messages import LocalGeofences
+from .messages import Geofences
 
-HEADER = "# Restricted zones. Updated by ZenohTransport when mission_manager publishes new ones.\n"
+HEADER = "# Restricted zones. Replaced by ZenohTransport when mission_manager has different ones.\n"
 
 
 def load(path: str) -> dict:
@@ -17,7 +17,7 @@ def load(path: str) -> dict:
     if not isinstance(raw, dict):
         raise ValueError(f"{path}: expected a mapping, got {type(raw).__name__}")
     raw["restricted_zones"] = raw.get("restricted_zones") or {}
-    return LocalGeofences(**raw).model_dump(mode="json")
+    return Geofences(**raw).model_dump(mode="json")
 
 
 def save(path: str, geofences: dict) -> None:

@@ -31,8 +31,7 @@ class ZenohTransport(object):
         self._device_states_lock = threading.Lock()
         self._geofence_path = geofence_path
         self._geofences: dict | None = None
-        self._geofence_callbacks: list[Callable[[dict], None]] = []
-        self._geofences_lock = threading.RLock()  # Reentrant: a callback may call geofences().
+        self._geofences_lock = threading.Lock()
 
     def connect(self, retry_interval_sec: float = 1.0) -> "ZenohTransport":
         if self._session is not None:
@@ -58,8 +57,6 @@ class ZenohTransport(object):
 
         logger.info("ZenohTransport connected to %s", self._router)
         self._cache_device_states()
-        if self._geofence_path is not None:
-            self._sync_geofences()
         return self
 
     def close(self) -> None:
@@ -96,44 +93,6 @@ class ZenohTransport(object):
         subscriber = self._session.declare_subscriber(keys.device_state("*"), _direct(_on_sample))
         self._subscribers.append(subscriber)
 
-    def _sync_geofences(self) -> None:
-        """Subscribes first, then asks mission_manager for its current zones,
-        so an update can't fall between the two. Without mission_manager the
-        query finds nothing and the local zones stay in effect."""
-        subscriber = self._session.declare_subscriber(
-            keys.geofences(), _direct(lambda sample: self._apply_geofences(sample.payload, sample.key_expr))
-        )
-        self._subscribers.append(subscriber)
-
-        try:
-            for reply in self._session.get(keys.geofences(), timeout=GEOFENCE_QUERY_TIMEOUT_SEC):
-                if reply.ok is not None:
-                    self._apply_geofences(reply.ok.payload, reply.ok.key_expr)
-        except zenoh.ZError as exc:
-            logger.warning("Geofence query failed, keeping the local zones: %s", exc)
-
-    def _apply_geofences(self, payload, key_expr) -> None:
-        try:
-            geofences = codec.decode_geofences(bytes(payload))
-        except ValueError as exc:
-            logger.warning("Rejecting geofences on %s, keeping the previous zones: %s", key_expr, exc)
-            return
-
-        with self._geofences_lock:
-            if geofences["updated_at"] <= self._geofences["updated_at"]:
-                return  # A repeat or an out-of-order update.
-            self._geofences = geofences
-            try:
-                geofence_store.save(self._geofence_path, geofences)
-            except OSError as exc:
-                logger.error("Couldn't save geofences to %s, using them until restart: %s", self._geofence_path, exc)
-            logger.info("Geofences updated: %d zone(s)", len(geofences["restricted_zones"]))
-            for callback in self._geofence_callbacks:
-                try:
-                    callback(copy.deepcopy(geofences))
-                except Exception:
-                    logger.exception("on_geofences callback raised")
-
     def subscribe_skeletons(self, device_id: str = "*") -> Iterator[dict]:
         """Returns a blocking generator of skeleton frame dicts. Frames are
         buffered in a ring of `max_queue`; when it's full the oldest are
@@ -152,28 +111,6 @@ class ZenohTransport(object):
                     yield frame
 
         return _frames()
-
-    def on_skeleton(self, callback: Callable[[dict], None], device_id: str = "*") -> None:
-        """Calls `callback` with every skeleton frame dict, for callers that
-        run their own threads and queues. Nothing is buffered or dropped.
-
-        `callback` runs on Zenoh's thread: keep it short (e.g. hand the
-        frame to your own queue), since a slow callback delays every other
-        message on this session.
-        """
-        session = self._require_session()
-
-        def _on_sample(sample) -> None:
-            frame = _decode(codec.decode_skeleton, sample)
-            if frame is None:
-                return
-            try:
-                callback(frame)
-            except Exception:
-                logger.exception("on_skeleton callback raised")
-
-        subscriber = session.declare_subscriber(keys.device_skeleton(device_id), _direct(_on_sample))
-        self._subscribers.append(subscriber)
 
     def on_device_state(self, callback: Callable[[dict], None], device_id: str = "*") -> None:
         """Calls `callback` with every state dict (`device_id`, `pose`,
@@ -216,27 +153,42 @@ class ZenohTransport(object):
                 if not _is_stale(received_at, max_age_sec)
             }
 
-    def on_geofences(self, callback: Callable[[dict], None]) -> None:
-        """Calls `callback` with the full zone set (`updated_at`,
-        `restricted_zones`) after every accepted update from mission_manager.
-        Register it before reading geofences(), so no update falls in between.
+    def fetch_geofences(self, timeout_sec: float = GEOFENCE_QUERY_TIMEOUT_SEC) -> dict:
+        """Asks mission_manager for the current zone set (`restricted_zones`)
+        and returns it. Different zones replace `geofence_path`, so they
+        survive a restart. Without a valid reply, returns the last known ones.
 
-        `callback` runs on Zenoh's thread: keep it short (e.g. put it on a
-        `queue.Queue` the main loop drains).
-        """
-        self._require_session()
+        Blocks for up to `timeout_sec`, so call it at startup and every few
+        seconds, not on every frame. Safe from any thread."""
+        session = self._require_session()
         self._require_geofence_path()
-        with self._geofences_lock:
-            self._geofence_callbacks.append(callback)
-
-    def geofences(self) -> dict:
-        """The current zone set (`updated_at`, `restricted_zones`): the latest
-        from mission_manager, otherwise what `geofence_path` holds. Safe from
-        any thread."""
-        self._require_session()
-        self._require_geofence_path()
+        try:
+            for reply in session.get(keys.geofences(), timeout=timeout_sec):
+                if reply.ok is not None:
+                    self._apply_geofences(reply.ok.payload, reply.ok.key_expr)
+                else:
+                    logger.warning("Geofence query got an error reply: %s", bytes(reply.err.payload))
+        except zenoh.ZError as exc:
+            logger.warning("Geofence query failed, keeping the last known zones: %s", exc)
         with self._geofences_lock:
             return copy.deepcopy(self._geofences)
+
+    def _apply_geofences(self, payload, key_expr) -> None:
+        try:
+            geofences = codec.decode_geofences(bytes(payload))
+        except ValueError as exc:
+            logger.warning("Rejecting geofences on %s, keeping the last known zones: %s", key_expr, exc)
+            return
+
+        with self._geofences_lock:
+            if geofences == self._geofences:
+                return
+            self._geofences = geofences
+            try:
+                geofence_store.save(self._geofence_path, geofences)
+            except OSError as exc:
+                logger.error("Couldn't save geofences to %s, using them until restart: %s", self._geofence_path, exc)
+            logger.info("Geofences updated: %d zone(s)", len(geofences["restricted_zones"]))
 
     def publish_anomaly(
         self,

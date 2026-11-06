@@ -2,16 +2,6 @@
 
 The Zenoh topics around Anomaly Detection. Every payload is JSON.
 
-| Key | Type | From | To |
-|---|---|---|---|
-| `devices/{device_id}/skeleton` | Publish | zenoh_bridge | Anomaly Detection |
-| `devices/{device_id}/state` | Publish | zenoh_bridge | Anomaly Detection, mission_manager |
-| `anomalies/{anomaly_id}/state` | Publish | Anomaly Detection | mission_manager |
-| `anomalies/{anomaly_id}/feedback` | Publish | mission_manager | Anomaly Detection |
-| `geofences/restricted_zones` | Query | Anomaly Detection asks | mission_manager replies |
-
-Each key has exactly one writer.
-
 ```mermaid
 flowchart LR
     BR["zenoh_bridge"]
@@ -27,12 +17,12 @@ flowchart LR
     MM -.->|"reply: full zone set"| AD
 ```
 
-## 1. Skeleton frame
+## 1. Skeleton Frame
 
 ### 1.1 Key
 
 ```
-devices/{device_id}/skeleton   zenoh_bridge -> Anomaly Detection
+devices/{device_id}/skeleton   # zenoh_bridge -> Anomaly Detection
 ```
 
 Published once per processed camera frame. A frame with no persons is valid.
@@ -76,8 +66,8 @@ robot the joints can lag behind the capture time.
 ## 2. Anomalies
 
 ```
-anomalies/{anomaly_id}/state      Anomaly Detection -> mission_manager
-anomalies/{anomaly_id}/feedback   mission_manager -> Anomaly Detection
+anomalies/{anomaly_id}/state      # Anomaly Detection -> mission_manager
+anomalies/{anomaly_id}/feedback   # mission_manager -> Anomaly Detection
 ```
 
 ### 2.1 Anomaly state
@@ -147,7 +137,7 @@ best-effort, so mission_manager also ignores refreshes of resolved anomalies.
 ## 3. Device state
 
 ```
-devices/{device_id}/state   zenoh_bridge -> Anomaly Detection, mission_manager
+devices/{device_id}/state 
 ```
 
 An IoT device has a fixed pose, and no battery or speed:
@@ -182,7 +172,7 @@ A robot that isn't localized has `pose: null`:
 |---|---|
 | `device_id` | Must match the `{device_id}` in the key |
 | `type` | `"robot"` or `"iot"` |
-| `pose` | `frame_id` is always `"map"`, `x`, `y` in meters, `yaw` in radians. `null` until a robot is localized, and when its localization goes stale |
+| `pose` | `frame_id` is always `"map"`, `x`, `y` in meters, `yaw` in radians, counter-clockwise from the map +x axis, with `x` east and `y` north. `null` until a robot is localized, and when its localization goes stale |
 | `timestamp` | Epoch seconds |
 | `battery` | Percent from 0 to 100, `null` when unknown or on an IoT device |
 | `speed` | m/s, negative when driving backwards, `null` when unknown or on an IoT device |
@@ -195,7 +185,7 @@ other fields as they are.
 ## 4. Geofences
 
 ```
-geofences/restricted_zones   Anomaly Detection queries, mission_manager replies
+geofences/restricted_zones  
 ```
 
 Nothing is published on this key. mission_manager declares a queryable, and

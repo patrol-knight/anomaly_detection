@@ -9,3 +9,5 @@ tests/
 pytest.ini
 requirements-dev.txt
 .pytest_cache//experiment/
+
+/experiment

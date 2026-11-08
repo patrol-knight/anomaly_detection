@@ -11,12 +11,14 @@ anomaly_detection
 ├── transport/              # Zenoh transport package (ZenohTransport)
 ├── docs/                   # transport guide and topic formats
 ├── experiment/             # publishes fake anomalies to test the transport
-├── scripts/                # local zenohd, skeleton visualizer
+├── scripts/                # local zenohd, standalone 2D visualizers
+├── visualization/          # live 3D view for `main.py --visualize` (optional GUI deps)
 ├── docker/
 │   └── Dockerfile
 ├── main.py                 # entrypoint
 ├── docker-compose.yml
 ├── requirements.txt
+├── requirements-visualize.txt  # optional: only for --visualize
 └── README.md
 ```
 
@@ -95,6 +97,23 @@ In another terminal:
 This passes the same Zenoh skeleton stream through the Temporal Resampler and
 shows the normalized output. By default, the resampler outputs a 20 FPS
 source-time stream.
+
+### Joint spike repair (V1.3, untested)
+
+Between ID stabilization and interpolation, the resampler repairs the raw joints it is about to use:
+
+- a joint more than 1.5 m from its person's per-frame median centre is interpolated from neighbouring
+  in-sphere observations, or projected onto the sphere when a reference is missing;
+- an isolated spike that both neighbouring 2-frame trends agree on is replaced.
+
+Every output person is then limited to 1.5 m around its fixed median centre. Missing joints are never
+filled, and publication latency is unchanged.
+
+Parameters, the master switch (`JOINT_REPAIR_ENABLED`) and the diagnostics switches are constants at
+the top of `temporal/joint_repair.py`. A per-device summary line (`joint repair iot-01 (last 30 s): …`)
+is logged at WARNING at most every 30 s. See
+[`docs/temporal_resampler_v1.3.md`](./docs/temporal_resampler_v1.3.md). Not yet covered by tests or
+live validation.
 
 ## Rule-based Anomaly Detection
 
@@ -216,3 +235,55 @@ map-frame position with the configured geofence while verifying detector output.
 Shows the raw skeleton, resampled skeleton and anomaly views side by side
 (`RAW INPUT | RESAMPLED SKELETON | ANOMALY DETECTION`), each drawn exactly as
 its standalone visualizer draws it. Use `--panel-height` to resize the window.
+
+## Live 3D view (`main.py --visualize`)
+
+`--visualize` opens one 3D window showing what the running detector actually uses, for every
+configured device at once, in the map frame (metres, equal XYZ scale):
+
+- ground grid (1 m), the map origin and its X (red), Y (green), Z (blue) axes
+- each camera: icon at Z = 1.2 m (display height only) at the device-state map XY, pointing along its
+  yaw, labelled with device ID and map X/Y
+- each camera's horizontal FOV sector on the ground, from `config/temporal_resampler.yaml` (the same
+  parsed `fov_deg` / `fov_range_m` the V1.2 FOV filter uses; `status.fov_*` in the device state is ignored)
+- the geofences the trespassing detector loaded, with their names
+- the processed skeletons, i.e. the normalized frames handed to the detectors (after ID stabilization,
+  FOV filtering and interpolation), labelled `device_id / person_id`
+- people with an active anomaly in the registry: red ring and anomaly types; the side panel lists
+  every registry entry (type, device, person, confidence, age, skeleton visible, published/resolved,
+  degrade_sec, ID)
+
+Install the optional GUI packages once, then start detection with the flag:
+
+    source .venv/bin/activate
+    pip install -r requirements-visualize.txt
+    python3 main.py --visualize
+
+| Input | Action |
+|---|---|
+| left-drag | rotate |
+| middle-drag, right-drag or Ctrl+left-drag | pan |
+| wheel | zoom |
+| `R` / **Reset view** | default oblique view over the whole known scene |
+| `F` / **Fit scene** | re-fit all cameras' FOVs and geofences, keeping the current angle |
+
+The view fits itself to the known cameras and geofences until you first move it; after that, a camera
+that appears later only adds a "press F" hint to the status bar. People never move the view.
+
+Behaviour:
+
+- Every device updates on its own. An empty processed frame clears that device's skeletons at once;
+  after 2 s without a processed frame (local monotonic clock) they are cleared and the device is
+  marked STALE, while its camera and FOV stay.
+- No cross-device association: two devices seeing the same person show two skeletons.
+- A device without a valid pose (no state, `pose: null`, wrong `frame_id`, non-finite x/y/yaw) gets
+  no camera or FOV; the status bar says why. Its skeletons are still drawn. A pose older than 2 s is
+  still drawn (faded), with a note that the FOV filter is currently skipping that device.
+- Anomaly lifetime, merging and identity `(device_id, person_id)` are the registry's; an entry stays
+  listed (skeleton "not visible") for as long as the registry keeps it.
+
+The window runs in a separate process. Detection never waits for it, closing it does not stop
+detection, and Ctrl+C stops both. Without the flag nothing GUI-related is imported. If the packages
+or a display are missing, `--visualize` prints one line and detection runs without the window.
+`--visualize` is not set up for the Docker image. The `scripts/` visualizers are unchanged,
+standalone per-device 2D tools.

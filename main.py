@@ -2,6 +2,7 @@
 
 import os
 import time
+import logging
 from queue import Queue
 
 import argparse
@@ -24,6 +25,7 @@ DEFAULT_GEOFENCE_CONFIG = os.path.join(CONFIG_DIR, "geofences.yaml")
 HISTORY_SEC = max(lying_down.WINDOW_SEC, trespassing.WINDOW_SEC, 1.0 / loitering.EVAL_HZ)
 REFRESH_HZ = 1.0                # Wall clock: re-publish every unresolved active anomaly.
 SILENT_DEVICE_SEC = 5.0         # Wall clock without raw frames before a device's state is dropped.
+DEVICE_STATE_MAX_AGE_SEC = 2.0  # Older device state skips the V1.2 FOV filter for that frame.
 
 
 def load_config(path: str) -> dict:
@@ -103,11 +105,32 @@ def forget_silent_devices(last_seen: dict, devices: dict, registry: AnomalyRegis
         print(f"[main] {device_id} silent for over {SILENT_DEVICE_SEC:.0f}s, dropped its detector state and anomalies")
 
 
-def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monotonic) -> None:
-    """Main loop on a connected transport. Everything here runs on the caller's thread; `clock` is wall time."""
+def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monotonic, visualize: bool = False) -> None:
+    """Main loop on a connected transport. Everything here runs on the caller's thread; `clock` is wall time.
+
+    visualize=True opens the live 3D view in its own process; it only ever reads copies of the latest
+    state, so detection never waits for it and keeps running when its window is closed.
+    """
     settings  = parse_resampler_config(config)  # Fails at startup on a missing or invalid device entry.
+    view = None
+    if visualize:
+        from visualization import start_visualizer  # GUI-free import; Qt is loaded in the viewer process only.
+        view = start_visualizer(transport, settings, zones, state_max_age_sec=DEVICE_STATE_MAX_AGE_SEC)
+    try:
+        _loop(transport, settings, zones, clock, view)
+    finally:
+        if view is not None:
+            view.close()
+
+
+def _loop(transport: ZenohTransport, settings, zones: dict, clock, view) -> None:
     queue     = NormalizedFrameQueue(maxlen=settings.queue_maxlen)
-    router    = ResamplerRouter(settings, queue)  # One independent resampler per configured device.
+    # One independent resampler per configured device. V1.2: each accepted raw frame looks up its
+    # device state once (in-memory cache, non-blocking) for the person FOV filter.
+    router    = ResamplerRouter(
+        settings, queue,
+        state_provider=lambda device_id: transport.device_state(device_id, max_age_sec=DEVICE_STATE_MAX_AGE_SEC),
+    )
     registry  = AnomalyRegistry(new_id=new_anomaly_id)
     refresh   = Rate(1.0 / REFRESH_HZ)
     resolved  = Queue()                    # anomaly_ids pushed from Zenoh's thread, applied here
@@ -120,6 +143,8 @@ def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monoton
         now = clock()
         # Before this frame is processed, so a device returning from silence can't revive old events.
         forget_silent_devices(last_seen, devices, registry, now)
+        if view is not None:
+            view.anomalies(registry)
         try:
             parse_map_frame(raw_frame)  # Wire contract check only; the resampler parses it again.
         except ValueError as exc:
@@ -145,6 +170,8 @@ def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monoton
                 print(f"[main] internal error in the detectors for {device_id!r} "
                       f"at t={frame.get('timestamp')!r}: {exc!r}")
                 raise
+            if view is not None:
+                view.frame(frame)  # Exactly what the detectors just consumed (read-only).
             for key in registry.sync(device_id, devices[device_id].active_observations()):
                 payload = registry.payload(key)  # New event: publish now, not at the next refresh.
                 if publish(transport, payload):
@@ -158,6 +185,8 @@ def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monoton
         if refresh.due(now):
             for payload in registry.payloads():
                 publish(transport, payload)
+        if view is not None:
+            view.anomalies(registry)
 
 
 def main() -> None:
@@ -165,7 +194,10 @@ def main() -> None:
     parser.add_argument("--zenoh-router", default=os.environ.get("ZENOH_ROUTER", "tcp/localhost:7447"))
     parser.add_argument("--resampler-config", default=DEFAULT_RESAMPLER_CONFIG)
     parser.add_argument("--geofence-config", default=DEFAULT_GEOFENCE_CONFIG)
+    parser.add_argument("--visualize", action="store_true",
+                        help="open the live 3D view (needs requirements-visualize.txt and a display)")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 
     config    = load_config(args.resampler_config)
     zones     = parse_restricted_zones(load_config(args.geofence_config))
@@ -174,7 +206,7 @@ def main() -> None:
     try:
         transport.connect()
         print(f"[main] connected to {args.zenoh_router}, {len(zones)} restricted zone(s), waiting for skeleton frames")
-        run(transport, config, zones)
+        run(transport, config, zones, visualize=args.visualize)
     except KeyboardInterrupt:
         pass
     finally:

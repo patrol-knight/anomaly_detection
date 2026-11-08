@@ -3,7 +3,7 @@ from collections import deque
 
 from temporal.frames import to_ns
 
-from .common import AnomalyEvent, forget_stale, make_event, tracks_by_person, update_active
+from .common import AnomalyEvent, apply_decision, forget_stale, make_event, tracks_by_person
 
 # Algorithm hyperparameters. Not user-facing config.
 EVAL_HZ = 1.0
@@ -29,6 +29,8 @@ class LoiteringDetector(object):
     def _store_latest_samples(self, history, now_ns: int) -> None:
         for person_id, track in tracks_by_person(history.snapshot(now_ns - EVAL_PERIOD_NS, now_ns)).items():
             ts_ns, person = track[-1]
+            if person.position is None:
+                continue  # Unknown map XY: no sample, so no made-up distance.
             samples = self._samples.setdefault(person_id, deque())
             if not samples or ts_ns > samples[-1][0]:
                 samples.append((ts_ns, person.position[0], person.position[1]))
@@ -55,8 +57,16 @@ class LoiteringDetector(object):
                 continue
             _, anchor_x, anchor_y = samples[0]
             ratio = sum(math.dist((x, y), (anchor_x, anchor_y)) <= RADIUS_M for _, x, y in samples) / len(samples)
-            ts_ns, x, y = samples[-1]
-            event = make_event(ANOMALY_TYPE, self.device_id, person_id, ts_ns, (x, y), ratio)
-            if update_active(self.active, person_id, event if ratio >= RATIO_THRESHOLD else None):
+            event = apply_decision(
+                self.active, person_id, ratio >= RATIO_THRESHOLD,
+                lambda: self._event(person_id, samples, now_ns, ratio),
+            )
+            if event is not None:
                 events.append(event)
         return events
+
+    def _event(self, person_id: int, samples: deque, now_ns: int, ratio: float) -> AnomalyEvent | None:
+        ts_ns, x, y = samples[-1]
+        if ts_ns != now_ns:
+            return None  # No position in the current frame: never publish an older sample as current.
+        return make_event(ANOMALY_TYPE, self.device_id, person_id, ts_ns, (x, y), ratio)

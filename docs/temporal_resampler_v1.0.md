@@ -1,5 +1,7 @@
 # Temporal Resampler
 
+> **Archived:** this document describes Temporal Resampler V1.0 (legacy bbox / world-XY payload). The current implementation is described in [temporal_resampler_v1.1.md](temporal_resampler_v1.1.md).
+
 ## Overview
 
 The Temporal Resampler converts an irregular, timestamped skeleton stream into a fixed-rate source-time stream for downstream anomaly detection.
@@ -398,9 +400,7 @@ Before ID stabilization or interpolation, person observations are filtered.
 
 A person is dropped when:
 
-$$
-person\_id < 0
-$$
+`person_id < 0`
 
 or when world-frame XY is invalid.
 

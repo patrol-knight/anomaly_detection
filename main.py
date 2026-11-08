@@ -2,16 +2,20 @@
 
 import os
 import time
+import logging
 from queue import Queue
 
 import argparse
 import yaml
 
 from transport import ZenohTransport, new_anomaly_id
-from anomaly_detection import AnomalyRegistry, LoiteringDetector, LyingDownDetector, TrespassingDetector, parse_restricted_zones
+from anomaly_detection import (
+    AnomalyRegistry, LoiteringDetector, LyingDownDetector, TrespassingDetector, parse_normalized_frame,
+    parse_restricted_zones,
+)
 from anomaly_detection import loitering, lying_down, trespassing
-from temporal import NormalizedFrameQueue, RawTemporalBuffer, TemporalResampler
-from temporal.frames import NS_PER_SEC, parse_frame
+from temporal import NormalizedFrameQueue, RawTemporalBuffer, ResamplerRouter, UnknownDeviceError, parse_resampler_config
+from temporal.frames import NS_PER_SEC, parse_map_frame
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config")
 DEFAULT_RESAMPLER_CONFIG = os.path.join(CONFIG_DIR, "temporal_resampler.yaml")
@@ -21,6 +25,7 @@ DEFAULT_GEOFENCE_CONFIG = os.path.join(CONFIG_DIR, "geofences.yaml")
 HISTORY_SEC = max(lying_down.WINDOW_SEC, trespassing.WINDOW_SEC, 1.0 / loitering.EVAL_HZ)
 REFRESH_HZ = 1.0                # Wall clock: re-publish every unresolved active anomaly.
 SILENT_DEVICE_SEC = 5.0         # Wall clock without raw frames before a device's state is dropped.
+DEVICE_STATE_MAX_AGE_SEC = 2.0  # Older device state skips the V1.2 FOV filter for that frame.
 
 
 def load_config(path: str) -> dict:
@@ -56,16 +61,16 @@ class Periodic(object):
 class DeviceDetectors(object):
     """One device's read-only normalized-frame history and its detectors. person_id is per device."""
 
-    def __init__(self, device_id: str, zones: dict) -> None:
-        # Normalized frames share the raw schema, so the resampler's timestamp-ordered buffer is reused.
+    def __init__(self, device_id: str, zones: dict, target_fps: int) -> None:
+        # History holds DetectorFrames (map-frame joints + derived XY) in the resampler's ordered buffer.
         self.history = RawTemporalBuffer(retention_sec=HISTORY_SEC)
         self.lying_down = Periodic(LyingDownDetector(device_id), lying_down.EVAL_HZ)
-        self.trespassing = Periodic(TrespassingDetector(device_id, zones), trespassing.EVAL_HZ)
+        self.trespassing = Periodic(TrespassingDetector(device_id, zones, target_fps), trespassing.EVAL_HZ)
         self.loitering = Periodic(LoiteringDetector(device_id), loitering.EVAL_HZ)
 
     def update(self, normalized_frame: dict) -> list:
         """Returns rising-edge events (for logging); the registry syncs against active_observations()."""
-        frame = parse_frame(normalized_frame)
+        frame = parse_normalized_frame(normalized_frame)
         self.history.append(frame)
         self.history.prune()
         lying_events = self.lying_down.run(self.history, frame.ts_ns)
@@ -100,13 +105,35 @@ def forget_silent_devices(last_seen: dict, devices: dict, registry: AnomalyRegis
         print(f"[main] {device_id} silent for over {SILENT_DEVICE_SEC:.0f}s, dropped its detector state and anomalies")
 
 
-def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monotonic) -> None:
-    """Main loop on a connected transport. Everything here runs on the caller's thread; `clock` is wall time."""
-    queue     = NormalizedFrameQueue(maxlen=config["queue_maxlen"])
+def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monotonic, visualize: bool = False) -> None:
+    """Main loop on a connected transport. Everything here runs on the caller's thread; `clock` is wall time.
+
+    visualize=True opens the live 3D view in its own process; it only ever reads copies of the latest
+    state, so detection never waits for it and keeps running when its window is closed.
+    """
+    settings  = parse_resampler_config(config)  # Fails at startup on a missing or invalid device entry.
+    view = None
+    if visualize:
+        from visualization import start_visualizer  # GUI-free import; Qt is loaded in the viewer process only.
+        view = start_visualizer(transport, settings, zones, state_max_age_sec=DEVICE_STATE_MAX_AGE_SEC)
+    try:
+        _loop(transport, settings, zones, clock, view)
+    finally:
+        if view is not None:
+            view.close()
+
+
+def _loop(transport: ZenohTransport, settings, zones: dict, clock, view) -> None:
+    queue     = NormalizedFrameQueue(maxlen=settings.queue_maxlen)
+    # One independent resampler per configured device. V1.2: each accepted raw frame looks up its
+    # device state once (in-memory cache, non-blocking) for the person FOV filter.
+    router    = ResamplerRouter(
+        settings, queue,
+        state_provider=lambda device_id: transport.device_state(device_id, max_age_sec=DEVICE_STATE_MAX_AGE_SEC),
+    )
     registry  = AnomalyRegistry(new_id=new_anomaly_id)
     refresh   = Rate(1.0 / REFRESH_HZ)
     resolved  = Queue()                    # anomaly_ids pushed from Zenoh's thread, applied here
-    resamplers: dict[str, TemporalResampler] = {}
     devices: dict[str, DeviceDetectors] = {}
     last_seen: dict[str, float] = {}       # device_id -> clock() at its last raw frame
 
@@ -116,21 +143,35 @@ def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monoton
         now = clock()
         # Before this frame is processed, so a device returning from silence can't revive old events.
         forget_silent_devices(last_seen, devices, registry, now)
+        if view is not None:
+            view.anomalies(registry)
         try:
-            device_id = raw_frame["device_id"]
-            if device_id not in resamplers:
-                resamplers[device_id] = TemporalResampler(device_id, config["target_fps"], queue)
-            resamplers[device_id].push(raw_frame)
-            last_seen[device_id] = now
-        except (KeyError, TypeError, ValueError) as exc:
-            print(f"[main] dropping malformed skeleton frame: {exc!r}")
+            parse_map_frame(raw_frame)  # Wire contract check only; the resampler parses it again.
+        except ValueError as exc:
+            print(f"[main] dropping malformed skeleton frame: {exc}")
             continue
+        try:
+            router.push(raw_frame)
+        except UnknownDeviceError as exc:
+            print(f"[main] rejecting skeleton frame: {exc}")
+            continue
+        except Exception as exc:  # Input already validated: this is a bug, not bad data.
+            print(f"[main] internal error in the temporal resampler for {raw_frame.get('device_id')!r}: {exc!r}")
+            raise
+        last_seen[raw_frame["device_id"]] = now
 
         for frame in queue.drain():
             device_id = frame["device_id"]
             if device_id not in devices:
-                devices[device_id] = DeviceDetectors(device_id, zones)
-            devices[device_id].update(frame)
+                devices[device_id] = DeviceDetectors(device_id, zones, settings.target_fps)
+            try:
+                devices[device_id].update(frame)
+            except Exception as exc:  # Normalized frames come from our own resampler: a bug either side.
+                print(f"[main] internal error in the detectors for {device_id!r} "
+                      f"at t={frame.get('timestamp')!r}: {exc!r}")
+                raise
+            if view is not None:
+                view.frame(frame)  # Exactly what the detectors just consumed (read-only).
             for key in registry.sync(device_id, devices[device_id].active_observations()):
                 payload = registry.payload(key)  # New event: publish now, not at the next refresh.
                 if publish(transport, payload):
@@ -144,6 +185,8 @@ def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monoton
         if refresh.due(now):
             for payload in registry.payloads():
                 publish(transport, payload)
+        if view is not None:
+            view.anomalies(registry)
 
 
 def main() -> None:
@@ -151,7 +194,10 @@ def main() -> None:
     parser.add_argument("--zenoh-router", default=os.environ.get("ZENOH_ROUTER", "tcp/localhost:7447"))
     parser.add_argument("--resampler-config", default=DEFAULT_RESAMPLER_CONFIG)
     parser.add_argument("--geofence-config", default=DEFAULT_GEOFENCE_CONFIG)
+    parser.add_argument("--visualize", action="store_true",
+                        help="open the live 3D view (needs requirements-visualize.txt and a display)")
     args = parser.parse_args()
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 
     config    = load_config(args.resampler_config)
     zones     = parse_restricted_zones(load_config(args.geofence_config))
@@ -160,7 +206,7 @@ def main() -> None:
     try:
         transport.connect()
         print(f"[main] connected to {args.zenoh_router}, {len(zones)} restricted zone(s), waiting for skeleton frames")
-        run(transport, config, zones)
+        run(transport, config, zones, visualize=args.visualize)
     except KeyboardInterrupt:
         pass
     finally:

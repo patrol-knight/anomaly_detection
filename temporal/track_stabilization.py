@@ -1,94 +1,149 @@
-import math
-from collections import defaultdict
-from dataclasses import replace
+"""Stage 1 of the V1.1 resampler: short-term person ID stabilization on map-frame joints.
 
-from .frames import NS_PER_SEC, RawFrame, to_ns
+Each raw observation's ID decision is centered on its own capture timestamp and uses raw IDs only
+as evidence, so a repair never feeds into another observation's decision.
+"""
+
+import math
+import statistics
+from collections import defaultdict
+
+from .frames import NS_PER_SEC, NUM_JOINTS, MapFrame, joint_valid
 
 # Algorithm hyperparameters. Not user-facing config.
-TRACK_ID_WINDOW_SEC = 0.200
 W_POSITION = 0.5
 W_VELOCITY = 0.3
 W_IOU = 0.2
 MAX_SPEED_MPS = 5.0
 VELOCITY_ERROR_SCALE_M = 1.0
 ACCEPT_SCORE = 0.75
-REJECT_SCORE = 0.50
+MIN_SHARED_JOINTS = 3
 
-TRACK_ID_WINDOW_NS = to_ns(TRACK_ID_WINDOW_SEC)
+# A pair whose implied speed exceeds MAX_SPEED_MPS rejects its whole candidate on that side (as in V1.0).
+REJECTED = "rejected"
 
-# An observation is (ts_ns, Person).
-
-
-def iou(a, b) -> float:
-    """IoU of two [x, y, w, h] boxes."""
-    inter_w = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
-    inter_h = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
-    inter = inter_w * inter_h
-    union = a[2] * a[3] + b[2] * b[3] - inter
-    return inter / union if union > 0 else 0.0
+# An observation is (ts_ns, MapPerson).
 
 
-def velocity_score(obs0, obs1, current) -> float:
-    """Constant-velocity prediction from obs0 -> obs1, evaluated at current's time."""
+def representative_xy(person) -> tuple | None:
+    """Coordinate-wise median map XY of the person's valid joints; None if every slot is missing."""
+    valid = [j for j in person.joints if joint_valid(j)]
+    if not valid:
+        return None
+    return (statistics.median(j[0] for j in valid), statistics.median(j[1] for j in valid))
+
+
+def iou_3d(a, b) -> float | None:
+    """Volume IoU of map-axis-aligned XYZ boxes over the joints valid in BOTH persons.
+
+    None (unavailable) with fewer than MIN_SHARED_JOINTS shared joints or a zero union volume.
+    """
+    shared = [i for i in range(NUM_JOINTS) if joint_valid(a.joints[i]) and joint_valid(b.joints[i])]
+    if len(shared) < MIN_SHARED_JOINTS:
+        return None
+
+    def box(person):
+        points = [person.joints[i][:3] for i in shared]
+        return [min(p[k] for p in points) for k in range(3)], [max(p[k] for p in points) for k in range(3)]
+
+    (lo_a, hi_a), (lo_b, hi_b) = box(a), box(b)
+    inter = math.prod(max(0.0, min(hi_a[k], hi_b[k]) - max(lo_a[k], lo_b[k])) for k in range(3))
+    vol_a = math.prod(hi_a[k] - lo_a[k] for k in range(3))
+    vol_b = math.prod(hi_b[k] - lo_b[k] for k in range(3))
+    union = vol_a + vol_b - inter
+    if union <= 0.0:
+        return None
+    return inter / union
+
+
+def velocity_score(obs0, obs1, current) -> float | None:
+    """Constant-velocity prediction from obs0 -> obs1 (same track, distinct times), at current's time."""
     (t0, p0), (t1, p1), (t, p) = obs0, obs1, current
+    xy0, xy1, xy = representative_xy(p0), representative_xy(p1), representative_xy(p)
+    if xy0 is None or xy1 is None or xy is None or t1 == t0:
+        return None
     ratio = (t - t1) / (t1 - t0)
-    predicted = [b + (b - a) * ratio for a, b in zip(p0.position, p1.position)]
-    error = math.dist(p.position, predicted)
+    predicted = [b + (b - a) * ratio for a, b in zip(xy0, xy1)]
+    error = math.dist(xy, predicted)
     return max(0.0, 1.0 - (error / VELOCITY_ERROR_SCALE_M) ** 2)
 
 
-def continuity_score(current, evidence, previous=None) -> float | None:
-    """Score that `current` continues the track holding `evidence`. None means hard reject.
+def pair_score(current, evidence, previous=None):
+    """Score that `current` continues the track holding `evidence`.
 
-    `previous` is the track's next observation further from `current`; without it S_vel is unavailable.
+    Returns REJECTED when the implied speed fails the gate, None when the pair is not usable evidence
+    (no representative XY, zero time difference, or neither velocity nor IoU available), else a float.
+    `previous` is the same track's next observation further from `current`, at a distinct timestamp.
     """
     (t, p), (t_ev, ev) = current, evidence
-    speed = math.dist(p.position, ev.position) / (abs(t - t_ev) / NS_PER_SEC)
-    if speed > MAX_SPEED_MPS:
+    xy, xy_ev = representative_xy(p), representative_xy(ev)
+    if xy is None or xy_ev is None or t == t_ev:
         return None
-    # Unavailable terms are left out, so the remaining weights renormalize.
-    terms = [(W_POSITION, 1.0), (W_IOU, iou(p.bbox, ev.bbox))]
+    speed = math.dist(xy, xy_ev) / (abs(t - t_ev) / NS_PER_SEC)
+    if speed > MAX_SPEED_MPS:
+        return REJECTED
+
+    optional = []
     if previous is not None:
-        terms.append((W_VELOCITY, velocity_score(previous, evidence, current)))
+        s_vel = velocity_score(previous, evidence, current)
+        if s_vel is not None:
+            optional.append((W_VELOCITY, s_vel))
+    s_iou = iou_3d(p, ev)
+    if s_iou is not None:
+        optional.append((W_IOU, s_iou))
+    if not optional:
+        return None  # Position-only pair: not counted.
+    terms = [(W_POSITION, 1.0)] + optional
     return sum(w * s for w, s in terms) / sum(w for w, _ in terms)
 
 
-def candidate_score(current, track: list) -> float | None:
-    """Mean continuity over one side's observations of a candidate, nearest first. None if any is rejected."""
+def candidate_score(current, track: list):
+    """Mean pair score over one side's observations of a candidate, nearest first.
+
+    REJECTED if any pair fails the speed gate; None if no pair is usable.
+    """
     scores = []
     for k, evidence in enumerate(track):
         previous = track[k + 1] if k + 1 < len(track) else None
-        score = continuity_score(current, evidence, previous)
-        if score is None:
-            return None
-        scores.append(score)
-    return sum(scores) / len(scores)
+        score = pair_score(current, evidence, previous)
+        if score is REJECTED:
+            return REJECTED
+        if score is not None:
+            scores.append(score)
+    return sum(scores) / len(scores) if scores else None
+
+
+def side_tracks(current_ns: int, side_frames) -> dict:
+    """raw person_id -> [(ts_ns, MapPerson), ...] nearest first, one observation per (id, timestamp)."""
+    tracks = defaultdict(list)
+    for f in sorted(side_frames, key=lambda f: abs(f.ts_ns - current_ns)):
+        for p in f.persons:
+            track = tracks[p.person_id]
+            if not track or track[-1][0] != f.ts_ns:  # A duplicate (id, ts) does not vote twice.
+                track.append((f.ts_ns, p))
+    return tracks
 
 
 def best_candidate(current, side_frames) -> tuple | None:
-    """(person_id, score) of the best non-rejected candidate on one side, or None."""
-    tracks = defaultdict(list)
-    for f in sorted(side_frames, key=lambda f: abs(f.ts_ns - current[0])):
-        for p in f.persons:
-            tracks[p.person_id].append((f.ts_ns, p))
-
-    scored = [(candidate_score(current, track), pid) for pid, track in tracks.items()]
-    best = max(((s, pid) for s, pid in scored if s is not None), default=None)
-    if best is None or best[0] < REJECT_SCORE:
-        return None
-    return best[1], best[0]
+    """(person_id, side average) of the best candidate on one side, or None. Exact ties: higher id (V1.0)."""
+    scored = []
+    for pid, track in side_tracks(current[0], side_frames).items():
+        score = candidate_score(current, track)
+        if score is not None and score is not REJECTED:
+            scored.append((score, pid))
+    best = max(scored, default=None)
+    return None if best is None else (best[1], best[0])
 
 
 def decide_id(raw_id: int, past, future) -> tuple:
-    """(final_id, score). Repairs only on strong, agreeing evidence; otherwise keeps raw_id with score 0."""
-    sides = [s for s in (past, future) if s is not None]
-    if not sides:
-        return raw_id, 0.0
-    if any(score < ACCEPT_SCORE for _, score in sides):
+    """(final_id, score). Renames only when BOTH sides strongly support the same candidate."""
+    if past is None or future is None:
+        return raw_id, 0.0  # One-sided or no evidence.
+    if past[1] < ACCEPT_SCORE or future[1] < ACCEPT_SCORE:
         return raw_id, 0.0  # Ambiguous.
-    if len({pid for pid, _ in sides}) > 1:
+    if past[0] != future[0]:
         return raw_id, 0.0  # Past and future conflict.
-    return sides[0][0], sum(score for _, score in sides) / len(sides)
+    return past[0], (past[1] + future[1]) / 2.0
 
 
 def resolve_one_to_one(persons, proposals: list) -> list:
@@ -108,19 +163,15 @@ def resolve_one_to_one(persons, proposals: list) -> list:
     return [pid if keeper[pid] == i else None for i, pid in enumerate(final)]
 
 
-def _stabilize_frame(frame: RawFrame, frames) -> RawFrame:
-    past = [f for f in frames if 0 < frame.ts_ns - f.ts_ns <= TRACK_ID_WINDOW_NS]
-    future = [f for f in frames if 0 < f.ts_ns - frame.ts_ns <= TRACK_ID_WINDOW_NS]
+def stable_ids(frame: MapFrame, frames, radius_ns: int) -> tuple:
+    """Final stable ID (None = dropped) for each person of `frame`, from raw-ID evidence within +-radius."""
+    past = [f for f in frames if 0 < frame.ts_ns - f.ts_ns <= radius_ns]
+    future = [f for f in frames if 0 < f.ts_ns - frame.ts_ns <= radius_ns]
     proposals = []
     for p in frame.persons:
         current = (frame.ts_ns, p)
+        if representative_xy(p) is None:
+            proposals.append((p.person_id, 0.0))  # Nothing to associate: keep the raw ID.
+            continue
         proposals.append(decide_id(p.person_id, best_candidate(current, past), best_candidate(current, future)))
-
-    final_ids = resolve_one_to_one(frame.persons, proposals)
-    persons = tuple(replace(p, person_id=pid) for p, pid in zip(frame.persons, final_ids) if pid is not None)
-    return replace(frame, persons=persons)
-
-
-def stabilize_ids(frames, targets) -> list:
-    """Copies of `targets` with short-term ID glitches repaired, using `frames` as +-window evidence."""
-    return [_stabilize_frame(target, frames) for target in targets]
+    return tuple(resolve_one_to_one(frame.persons, proposals))

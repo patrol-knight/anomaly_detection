@@ -1,0 +1,253 @@
+"""GUI-free scene model for the live 3D view: what to draw, from the pipeline's own data.
+
+Nothing here filters, smooths or re-derives skeletons. Camera poses go through the FOV filter's own
+`temporal.fov.camera_pose`, joint validity is the detectors' `joint_finite`, and anomaly identity is
+the registry key `(device_id, person_id)`.
+"""
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from anomaly_detection.common import joint_finite, map_xy
+from temporal import fov
+
+# Display policy. Not user-facing config.
+STALE_SEC = 2.0           # Local monotonic time without a processed frame before a device's skeletons go.
+CAMERA_ICON_Z_M = 1.2     # Height the camera icon is drawn at. Display only: joints are never moved.
+DEFAULT_HALF_SPAN_M = 5.0 # Scene extent around the map origin when no camera or geofence is known.
+ARC_STEP_DEG = 3.0        # FOV arc tessellation.
+
+
+# --- What the main loop hands over (picklable, immutable) ---
+
+@dataclass(frozen=True)
+class AnomalyView:
+    """One registry entry, copied on the detection thread. One per (device_id, person_id)."""
+
+    device_id: str
+    person_id: int
+    anomaly_id: str
+    types: tuple              # sorted anomaly types, as published
+    confidences: tuple        # ((type, confidence), ...) in `types` order
+    detected_at: float        # host wall clock (registry clock)
+    resolved: bool            # operator resolved: tracked but no longer published
+    x: float                  # newest observation, map metres (as published)
+    y: float
+    degrade_sec: float
+
+
+@dataclass(frozen=True)
+class FrameEntry:
+    """The latest processed frame of one device and when (local monotonic clock) it was handed over."""
+
+    frame: dict
+    received: float
+    seq: int
+
+
+# --- Cameras and FOV ---
+
+@dataclass(frozen=True)
+class CameraView:
+    device_id: str
+    x: float
+    y: float
+    yaw: float        # radians, counter-clockwise from map +X (the FOV filter's convention)
+    fov_deg: float
+    fov_range_m: float
+
+
+def camera_view(device_id: str, state, fov_deg: float, fov_range_m: float) -> tuple:
+    """(CameraView, None) from a device-state dict, or (None, reason). Same validation as the FOV filter."""
+    if state is None:
+        return None, "no device state received"
+    pose, reason = fov.camera_pose(device_id, state)
+    if pose is None:
+        return None, reason
+    return CameraView(device_id, pose[0], pose[1], pose[2], fov_deg, fov_range_m), None
+
+
+def full_circle(camera: CameraView) -> bool:
+    return camera.fov_deg >= 360.0 - 1e-9
+
+
+def sector_arc(camera: CameraView) -> np.ndarray:
+    """(N, 2) map XY along the outer arc, from yaw - fov/2 counter-clockwise to yaw + fov/2."""
+    half = math.radians(camera.fov_deg) / 2.0
+    steps = max(2, math.ceil(camera.fov_deg / ARC_STEP_DEG))
+    angles = camera.yaw + np.linspace(-half, half, steps + 1)
+    return np.column_stack([camera.x + camera.fov_range_m * np.cos(angles),
+                            camera.y + camera.fov_range_m * np.sin(angles)])
+
+
+def sector_mesh(camera: CameraView, z: float) -> tuple:
+    """(vertexes (N+1, 3), faces (N, 3)): a triangle fan from the camera XY over the arc."""
+    arc = sector_arc(camera)
+    vertexes = np.vstack([[camera.x, camera.y, z], np.column_stack([arc, np.full(len(arc), z)])])
+    faces = np.array([[0, i, i + 1] for i in range(1, len(arc))], dtype=np.int32)
+    return vertexes, faces
+
+
+def sector_outline(camera: CameraView, z: float) -> np.ndarray:
+    """Line strip: radial edge, outer arc, radial edge (just the arc for a 360 deg FOV)."""
+    arc = sector_arc(camera)
+    arc = np.column_stack([arc, np.full(len(arc), z)])
+    if full_circle(camera):
+        return arc
+    apex = np.array([[camera.x, camera.y, z]])
+    return np.vstack([apex, arc, apex])
+
+
+def camera_icon(camera: CameraView, z: float = CAMERA_ICON_Z_M) -> tuple:
+    """(square (5, 3), triangle (4, 3)) closed line strips: a body square plus a lens triangle that
+    opens towards the yaw direction, in the horizontal plane at height z."""
+    c, s = math.cos(camera.yaw), math.sin(camera.yaw)
+
+    def place(local):
+        return np.array([[camera.x + u * c - v * s, camera.y + u * s + v * c, z] for u, v in local])
+
+    half = 0.25
+    square = place([(-half, -half), (half, -half), (half, half), (-half, half), (-half, -half)])
+    triangle = place([(half, 0.0), (half + 0.4, -0.25), (half + 0.4, 0.25), (half, 0.0)])
+    return square, triangle
+
+
+# --- Geofences ---
+
+def _signed_area(polygon) -> float:
+    return 0.5 * sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(polygon, polygon[1:] + polygon[:1]))
+
+
+def triangulate(polygon) -> list:
+    """Ear clipping for a simple polygon (either winding). [] if it cannot be triangulated."""
+    points = [tuple(p) for p in polygon]
+    if len(points) < 3 or abs(_signed_area(points)) < 1e-12:
+        return []
+    order = list(range(len(points)))
+    if _signed_area(points) < 0:
+        order.reverse()
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    def inside(p, a, b, c):
+        return cross(a, b, p) >= 0 and cross(b, c, p) >= 0 and cross(c, a, p) >= 0
+
+    triangles = []
+    while len(order) > 3:
+        for k in range(len(order)):
+            i, j, l = order[k - 1], order[k], order[(k + 1) % len(order)]
+            a, b, c = points[i], points[j], points[l]
+            if cross(a, b, c) <= 1e-12:
+                continue  # reflex or degenerate corner
+            if any(inside(points[m], a, b, c) for m in order if m not in (i, j, l)):
+                continue
+            triangles.append((i, j, l))
+            order.pop(k)
+            break
+        else:
+            return []  # self-intersecting: outline only
+    triangles.append(tuple(order))
+    return triangles
+
+
+# --- Scene extent ---
+
+def scene_bounds(cameras, zones: dict) -> tuple:
+    """(xmin, xmax, ymin, ymax) covering the map origin, every drawn FOV sector and every geofence.
+    Skeletons are deliberately not included, so people never move the view."""
+    xs, ys = [0.0], [0.0]
+    for camera in cameras:
+        arc = sector_arc(camera)
+        xs += [camera.x, *arc[:, 0]]
+        ys += [camera.y, *arc[:, 1]]
+        if full_circle(camera) or camera.fov_deg > 180.0:
+            # The arc misses the sector's extreme points on the far side; the full disk box is safe.
+            xs += [camera.x - camera.fov_range_m, camera.x + camera.fov_range_m]
+            ys += [camera.y - camera.fov_range_m, camera.y + camera.fov_range_m]
+    for polygon in zones.values():
+        xs += [p[0] for p in polygon]
+        ys += [p[1] for p in polygon]
+    if len(xs) == 1:
+        h = DEFAULT_HALF_SPAN_M
+        return -h, h, -h, h
+    return min(xs), max(xs), min(ys), max(ys)
+
+
+def contains(outer: tuple, inner: tuple, tol: float = 1e-6) -> bool:
+    return (outer[0] <= inner[0] + tol and outer[1] >= inner[1] - tol
+            and outer[2] <= inner[2] + tol and outer[3] >= inner[3] - tol)
+
+
+# --- Skeletons ---
+
+def device_persons(entry: FrameEntry | None, now: float, stale_sec: float = STALE_SEC) -> tuple:
+    """(persons to draw, status, stale). An empty frame clears at once; a silent device clears after stale_sec."""
+    if entry is None:
+        return [], "waiting for processed frames", False
+    age = now - entry.received
+    if age > stale_sec:
+        return [], f"stale: no processed frame for {age:.1f} s", True
+    persons = entry.frame.get("persons") or []
+    return persons, f"{len(persons)} person(s), frame {entry.frame.get('frame_index')}", False
+
+
+def person_geometry(person: dict) -> tuple:
+    """(joints (M, 3), bone segments (2E, 3), label anchor (3,) or None, ground XY or None).
+
+    Only joints with finite X, Y, Z are drawn; a connection is drawn only when both ends are drawn.
+    Connections are the payload's own topology (`persons[].connections`, the fixed COCO-19 edges).
+    """
+    joints = person.get("joints") or []
+    valid = [isinstance(j, (list, tuple)) and len(j) >= 3 and joint_finite(j) for j in joints]
+    points = np.array([joints[i][:3] for i, ok in enumerate(valid) if ok], dtype=float).reshape(-1, 3)
+    segments = []
+    for edge in person.get("connections") or []:
+        if len(edge) != 2:
+            continue
+        a, b = edge
+        if 0 <= a < len(joints) and 0 <= b < len(joints) and valid[a] and valid[b]:
+            segments += [joints[a][:3], joints[b][:3]]
+    segments = np.array(segments, dtype=float).reshape(-1, 3)
+    anchor = None
+    if len(points):
+        top = points[np.argmax(points[:, 2])]
+        anchor = np.array([top[0], top[1], top[2] + 0.25])
+    ground = map_xy(joints) if all(isinstance(j, (list, tuple)) and len(j) >= 3 for j in joints) else None
+    return points, segments, anchor, ground
+
+
+def anomaly_index(anomalies) -> dict:
+    """(device_id, person_id) -> AnomalyView: the registry's own identity, never person_id alone."""
+    return {(a.device_id, a.person_id): a for a in anomalies}
+
+
+# --- Stable person colours ---
+
+PERSON_PALETTE = (  # RGB 0..1; no red/orange (anomalies, geofences) and no FOV blue.
+    (0.30, 0.85, 0.40), (0.95, 0.85, 0.25), (0.80, 0.45, 0.95), (0.25, 0.85, 0.85), (0.65, 0.95, 0.30),
+    (0.95, 0.55, 0.80), (0.95, 0.95, 0.95), (0.80, 0.65, 0.45), (0.45, 0.95, 0.70), (0.70, 0.70, 1.00),
+)
+
+
+class ColourAllocator:
+    """Gives each (device_id, person_id) a colour on first sight and keeps it for the session,
+    preferring the colour least used by the people currently on screen."""
+
+    def __init__(self, palette=PERSON_PALETTE, max_remembered: int = 4096) -> None:
+        self._palette = palette
+        self._assigned: dict = {}
+        self._max = max_remembered
+
+    def colour(self, key, visible_keys=()) -> tuple:
+        index = self._assigned.get(key)
+        if index is None:
+            used = [self._assigned[k] for k in visible_keys if k in self._assigned and k != key]
+            counts = [used.count(i) for i in range(len(self._palette))]
+            index = counts.index(min(counts))
+            if len(self._assigned) >= self._max:
+                self._assigned.pop(next(iter(self._assigned)))
+            self._assigned[key] = index
+        return self._palette[index]

@@ -1,5 +1,8 @@
 # Rule-Based Anomaly Detection
 
+> This page documents V2.0 (V1.0 input schema). For the current map-frame version, see
+> [Anomaly Detection V2.1](anomaly_detection_v2.1.md).
+
 ```mermaid
 flowchart LR
     A["Normalized Frame<br/>from TemporalResampler<br/>20 FPS source-time grid"]
@@ -53,7 +56,7 @@ Zenoh skeleton frame (devices/{device_id}/skeleton)
   -> publish anomalies/{anomaly_id}/state (immediately when new, then every 1 s wall clock)
 ```
 
-Detectors never see raw Zenoh frames. They only see frames already normalized by the Temporal Resampler (see `docs/temporal_resampler.md`).
+Detectors never see raw Zenoh frames. They only see frames already normalized by the Temporal Resampler (see [`docs/temporal_resampler_v1.1.md`](temporal_resampler_v1.1.md); V1.0: [`docs/temporal_resampler_v1.0.md`](temporal_resampler_v1.0.md)).
 
 ---
 

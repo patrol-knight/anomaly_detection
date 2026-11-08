@@ -1,3 +1,20 @@
 # Temporal resampler runtime config.
 target_fps: 20
 queue_maxlen: 128
+
+# Every device that may publish devices/{device_id}/skeleton must be listed; frames from any other
+# device_id are rejected. search_radius_ms (R) is the inclusive radius on each side of a search
+# center, shared by ID stabilization and interpolation. raw_buffer_retention_ms must be >= 3 * R.
+# V1.2 person FOV filter: fov_deg is the full horizontal angle centred on the device yaw (0, 360],
+# fov_range_m the maximum map-XY distance (> 0). Optional; defaults 120 and 8.0.
+devices:
+  iot-01:
+    raw_buffer_retention_ms: 1500
+    search_radius_ms: 500
+    fov_deg: 120
+    fov_range_m: 8.0
+  iot-02:
+    raw_buffer_retention_ms: 1500
+    search_radius_ms: 500
+    fov_deg: 120
+    fov_range_m: 8.0

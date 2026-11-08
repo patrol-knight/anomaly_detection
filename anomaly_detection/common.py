@@ -1,13 +1,58 @@
+import math
+import statistics
 from collections import defaultdict
 from dataclasses import dataclass
 
-from temporal.frames import to_ns, to_seconds
+from temporal.frames import parse_map_frame, to_ns, to_seconds
 
 # Algorithm hyperparameters. Not user-facing config.
 STALE_SEC = 5.0
+MIN_POSITION_JOINTS = 3  # Finite-XYZ joints needed for a person's map XY; fewer means "position unknown".
 
 STALE_NS = to_ns(STALE_SEC)
 
+
+# --- Detector input: one normalized V1.1 frame as the detectors see it ---
+
+@dataclass(frozen=True)
+class DetectorPerson:
+    """One stable-ID person of a normalized frame."""
+
+    person_id: int
+    score: float
+    joints: tuple             # 17 x (X, Y, Z, confidence), map frame, metres; XYZ None = missing
+    position: tuple | None    # (x, y) map metres from map_xy(), or None when unknown
+
+
+@dataclass(frozen=True)
+class DetectorFrame:
+    ts_ns: int                # Normalized grid timestamp (source time)
+    persons: tuple
+
+
+def joint_finite(joint) -> bool:
+    """X, Y and Z are all finite numbers. No confidence gating: that is done upstream."""
+    return all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in joint[:3])
+
+
+def map_xy(joints) -> tuple | None:
+    """Per-axis median map XY over the finite-XYZ joints; None with fewer than MIN_POSITION_JOINTS."""
+    valid = [j for j in joints if joint_finite(j)]
+    if len(valid) < MIN_POSITION_JOINTS:
+        return None
+    return statistics.median(j[0] for j in valid), statistics.median(j[1] for j in valid)
+
+
+def parse_normalized_frame(raw: dict) -> DetectorFrame:
+    """A NormalizedFrameQueue frame (V1.1 schema) -> DetectorFrame. Raises ValueError on a bad frame."""
+    frame = parse_map_frame(raw)
+    return DetectorFrame(
+        ts_ns=frame.ts_ns,
+        persons=tuple(DetectorPerson(p.person_id, p.score, p.joints, map_xy(p.joints)) for p in frame.persons),
+    )
+
+
+# --- Detector output ---
 
 @dataclass(frozen=True)
 class AnomalyEvent:
@@ -27,7 +72,7 @@ def make_event(anomaly_type: str, device_id: str, person_id: int, ts_ns: int, po
 
 
 def tracks_by_person(frames) -> dict:
-    """person_id -> [(ts_ns, Person), ...], oldest first."""
+    """person_id -> [(ts_ns, DetectorPerson), ...], oldest first."""
     tracks = defaultdict(list)
     for frame in frames:
         for person in frame.persons:
@@ -35,10 +80,13 @@ def tracks_by_person(frames) -> dict:
     return tracks
 
 
-def vote_ratio(track: list, vote) -> float | None:
-    """Positive / valid votes. vote(person) returns True, False, or None for an invalid observation."""
-    votes = [v for v in (vote(person) for _, person in track) if v is not None]
-    return sum(votes) / len(votes) if votes else None
+def current_position(track: list, now_ns: int) -> tuple | None:
+    """The person's map XY in the frame being evaluated (ts == now_ns), or None if absent or unknown.
+
+    Never falls back to an older observation: a published position is always the current one.
+    """
+    ts_ns, person = track[-1]
+    return person.position if ts_ns == now_ns else None
 
 
 def update_active(active: dict, person_id: int, event: AnomalyEvent | None) -> bool:
@@ -50,6 +98,22 @@ def update_active(active: dict, person_id: int, event: AnomalyEvent | None) -> b
     was_active = person_id in active
     active[person_id] = event
     return not was_active
+
+
+def apply_decision(active: dict, person_id: int, passed: bool, make) -> AnomalyEvent | None:
+    """Window decision -> active state. Returns the event on an inactive -> active transition.
+
+    passed=False clears the person. passed=True needs the current map XY: `make()` returns the event,
+    or None when the current frame has no known position. Then nothing changes: a new event waits for
+    the next evaluation that has a position (it is not lost), and an active one keeps its last event.
+    """
+    if not passed:
+        update_active(active, person_id, None)
+        return None
+    event = make()
+    if event is None:
+        return None
+    return event if update_active(active, person_id, event) else None
 
 
 def forget_stale(last_seen_ns: dict, now_ns: int) -> list:

@@ -1,0 +1,4 @@
+# Optional: only for `python3 main.py --visualize` (live 3D view). Detection itself does not need these.
+pyqtgraph>=0.13.7
+PySide6-Essentials>=6.5
+PyOpenGL>=3.1

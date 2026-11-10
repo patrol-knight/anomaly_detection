@@ -10,9 +10,10 @@ import yaml
 
 from transport import ZenohTransport, new_anomaly_id
 from anomaly_detection import (
-    AnomalyRegistry, LoiteringDetector, LyingDownDetector, TrespassingDetector, parse_normalized_frame,
-    parse_restricted_zones,
+    AnomalyRegistry, GeofencePoller, GeofenceState, LoiteringDetector, LyingDownDetector, TrespassingDetector,
+    parse_normalized_frame, parse_restricted_zones,
 )
+from anomaly_detection.geofences import describe
 from anomaly_detection import loitering, lying_down, trespassing
 from temporal import NormalizedFrameQueue, RawTemporalBuffer, ResamplerRouter, UnknownDeviceError, parse_resampler_config
 from temporal.frames import NS_PER_SEC, parse_map_frame
@@ -26,6 +27,7 @@ HISTORY_SEC = max(lying_down.WINDOW_SEC, trespassing.WINDOW_SEC, 1.0 / loitering
 REFRESH_HZ = 1.0                # Wall clock: re-publish every unresolved active anomaly.
 SILENT_DEVICE_SEC = 5.0         # Wall clock without raw frames before a device's state is dropped.
 DEVICE_STATE_MAX_AGE_SEC = 2.0  # Older device state skips the V1.2 FOV filter for that frame.
+GEOFENCE_POLL_SEC = 1.0         # Wall clock: target interval between background geofence queries.
 
 
 def load_config(path: str) -> dict:
@@ -68,6 +70,9 @@ class DeviceDetectors(object):
         self.trespassing = Periodic(TrespassingDetector(device_id, zones, target_fps), trespassing.EVAL_HZ)
         self.loitering = Periodic(LoiteringDetector(device_id), loitering.EVAL_HZ)
 
+    def set_zones(self, zones) -> None:
+        self.trespassing.detector.set_zones(zones)
+
     def update(self, normalized_frame: dict) -> list:
         """Returns rising-edge events (for logging); the registry syncs against active_observations()."""
         frame = parse_normalized_frame(normalized_frame)
@@ -105,25 +110,29 @@ def forget_silent_devices(last_seen: dict, devices: dict, registry: AnomalyRegis
         print(f"[main] {device_id} silent for over {SILENT_DEVICE_SEC:.0f}s, dropped its detector state and anomalies")
 
 
-def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monotonic, visualize: bool = False) -> None:
+def run(transport: ZenohTransport, config: dict, zones: "GeofenceState | dict", clock=time.monotonic,
+        visualize: bool = False) -> None:
     """Main loop on a connected transport. Everything here runs on the caller's thread; `clock` is wall time.
 
+    `zones` is the live GeofenceState (updated by a GeofencePoller), or a plain zone dict for fixed zones.
     visualize=True opens the live 3D view in its own process; it only ever reads copies of the latest
     state, so detection never waits for it and keeps running when its window is closed.
     """
     settings  = parse_resampler_config(config)  # Fails at startup on a missing or invalid device entry.
+    geofences = zones if isinstance(zones, GeofenceState) else GeofenceState(zones)
     view = None
     if visualize:
         from visualization import start_visualizer  # GUI-free import; Qt is loaded in the viewer process only.
-        view = start_visualizer(transport, settings, zones, state_max_age_sec=DEVICE_STATE_MAX_AGE_SEC)
+        # The viewer reads `geofences` itself, so zone changes reach it even while no skeleton frame arrives.
+        view = start_visualizer(transport, settings, geofences, state_max_age_sec=DEVICE_STATE_MAX_AGE_SEC)
     try:
-        _loop(transport, settings, zones, clock, view)
+        _loop(transport, settings, geofences, clock, view)
     finally:
         if view is not None:
             view.close()
 
 
-def _loop(transport: ZenohTransport, settings, zones: dict, clock, view) -> None:
+def _loop(transport: ZenohTransport, settings, geofences: GeofenceState, clock, view) -> None:
     queue     = NormalizedFrameQueue(maxlen=settings.queue_maxlen)
     # One independent resampler per configured device. V1.2: each accepted raw frame looks up its
     # device state once (in-memory cache, non-blocking) for the person FOV filter.
@@ -136,11 +145,19 @@ def _loop(transport: ZenohTransport, settings, zones: dict, clock, view) -> None
     resolved  = Queue()                    # anomaly_ids pushed from Zenoh's thread, applied here
     devices: dict[str, DeviceDetectors] = {}
     last_seen: dict[str, float] = {}       # device_id -> clock() at its last raw frame
+    applied   = geofences.snapshot()       # The zone set every detector currently holds.
 
     transport.on_anomaly_resolved(lambda feedback: resolved.put(feedback["anomaly_id"]))
     # Blocks on the subscriber and keeps this process alive on its own.
     for raw_frame in transport.subscribe_skeletons():
         now = clock()
+        # Detectors only evaluate below, on this thread, so taking the latest zones here means every
+        # evaluation sees one whole zone set and no evaluation lags behind the poller by more than a frame.
+        latest = geofences.snapshot()
+        if latest.version != applied.version:
+            for detectors in devices.values():
+                detectors.set_zones(latest.zones)
+            applied = latest
         # Before this frame is processed, so a device returning from silence can't revive old events.
         forget_silent_devices(last_seen, devices, registry, now)
         if view is not None:
@@ -163,7 +180,7 @@ def _loop(transport: ZenohTransport, settings, zones: dict, clock, view) -> None
         for frame in queue.drain():
             device_id = frame["device_id"]
             if device_id not in devices:
-                devices[device_id] = DeviceDetectors(device_id, zones, settings.target_fps)
+                devices[device_id] = DeviceDetectors(device_id, applied.zones, settings.target_fps)
             try:
                 devices[device_id].update(frame)
             except Exception as exc:  # Normalized frames come from our own resampler: a bug either side.
@@ -200,16 +217,21 @@ def main() -> None:
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 
     config    = load_config(args.resampler_config)
-    zones     = parse_restricted_zones(load_config(args.geofence_config))
-    transport = ZenohTransport(router=args.zenoh_router)
+    # The local YAML is the starting point; the transport replaces it whenever mission_manager has other zones.
+    geofences = GeofenceState(parse_restricted_zones(load_config(args.geofence_config)))
+    transport = ZenohTransport(router=args.zenoh_router, geofence_path=args.geofence_config)
+    poller    = GeofencePoller(transport.fetch_geofences, geofences, interval_sec=GEOFENCE_POLL_SEC)
 
     try:
         transport.connect()
-        print(f"[main] connected to {args.zenoh_router}, {len(zones)} restricted zone(s), waiting for skeleton frames")
-        run(transport, config, zones, visualize=args.visualize)
+        print(f"[main] connected to {args.zenoh_router}, geofences {describe(geofences.snapshot())} "
+              f"from {args.geofence_config}, waiting for skeleton frames")
+        poller.start()  # First query right away, then every GEOFENCE_POLL_SEC, on its own thread.
+        run(transport, config, geofences, visualize=args.visualize)
     except KeyboardInterrupt:
         pass
     finally:
+        poller.stop()   # Before close(): no query may start on a closed session.
         transport.close()
 
 

@@ -11,6 +11,9 @@ block or stop detection:
 Nothing is queued: the main loop only overwrites the latest state, and the sender ships one
 snapshot at a time at most SEND_HZ, after the viewer acknowledged the previous one. A slow viewer
 just skips states. Each device keeps its own latest frame, so a fast device cannot evict a slow one.
+
+Every snapshot also carries the current geofences and their version, read by the sender thread straight
+from the shared GeofenceState, so the viewer converges on the latest zones even with no skeleton input.
 """
 
 import importlib.util
@@ -93,8 +96,10 @@ class LatestState(object):
 class Visualizer(object):
     """Handle the main loop holds while --visualize is on. Every method is non-blocking except close()."""
 
-    def __init__(self, process, conn, device_ids, state_lookup, state_max_age_sec: float) -> None:
+    def __init__(self, process, conn, device_ids, state_lookup, state_max_age_sec: float, geofences=None) -> None:
         self.state = LatestState()
+        self._geofences = geofences  # GeofenceState (anything with .snapshot()), or None to send no zones
+        self._zones_message = None   # (version, picklable zones) cache: rebuilt only when the version changes
         self._process = process
         self._conn = conn
         self._device_ids = tuple(device_ids)
@@ -141,6 +146,15 @@ class Visualizer(object):
             states[device_id] = {"state": state, "fresh": fresh}
         return states
 
+    def _zones(self) -> dict | None:
+        """{"version", "zones"} of the latest geofences, as plain picklable data."""
+        if self._geofences is None:
+            return None
+        snapshot = self._geofences.snapshot()
+        if self._zones_message is None or self._zones_message["version"] != snapshot.version:
+            self._zones_message = {"version": snapshot.version, "zones": plain_zones(snapshot.zones)}
+        return self._zones_message
+
     def _receive(self):
         """Next message from the viewer, or None once asked to stop. Raises EOFError if it exited."""
         while not self._stop.is_set():
@@ -163,9 +177,11 @@ class Visualizer(object):
             while not self._stop.is_set():
                 started = time.monotonic()
                 frames, anomalies = self.state.snapshot()
-                self._conn.send(("snapshot", {
-                    "frames": frames, "anomalies": anomalies, "states": self._device_states(),
-                }))
+                message = {"frames": frames, "anomalies": anomalies, "states": self._device_states()}
+                zones = self._zones()
+                if zones is not None:
+                    message["geofences"] = zones
+                self._conn.send(("snapshot", message))
                 reply = self._receive()  # Wait for the ack: at most one snapshot in flight.
                 if reply is None:
                     return
@@ -186,21 +202,28 @@ class Visualizer(object):
                       "Detection continues.", flush=True)
 
 
-def viewer_init(settings, zones: dict, state_max_age_sec: float) -> dict:
-    """Static scene config for the viewer: each device's effective FOV exactly as the filter parsed it."""
+def plain_zones(zones) -> dict:
+    """zone_id -> [(x, y), ...] as plain picklable data."""
+    return {name: [tuple(p) for p in polygon] for name, polygon in zones.items()}
+
+
+def viewer_init(settings, zones, state_max_age_sec: float, zones_version: int = 1) -> dict:
+    """Scene config for the viewer: each device's effective FOV exactly as the filter parsed it, and the
+    geofences at start (later versions arrive with the snapshots)."""
     return {
         "devices": {d: {"fov_deg": c.fov_deg, "fov_range_m": c.fov_range_m} for d, c in settings.devices.items()},
-        "zones": {name: [tuple(p) for p in polygon] for name, polygon in zones.items()},
+        "zones": plain_zones(zones),
+        "zones_version": zones_version,
         "stale_sec": STALE_SEC,
         "state_max_age_sec": state_max_age_sec,
     }
 
 
-def start_visualizer(transport, settings, zones: dict, state_max_age_sec: float) -> Visualizer | None:
+def start_visualizer(transport, settings, geofences, state_max_age_sec: float) -> Visualizer | None:
     """Start the 3D window for `main.run`. Returns None (with a one-line reason) when it cannot start.
 
-    `settings` is the parsed ResamplerConfig the FOV filter uses, `zones` the detector's geofences and
-    `state_max_age_sec` the FOV filter's device-state age limit.
+    `settings` is the parsed ResamplerConfig the FOV filter uses, `geofences` the detector's live
+    GeofenceState (or a fixed zone dict) and `state_max_age_sec` the FOV filter's device-state age limit.
     """
     missing = missing_dependencies()
     if missing:
@@ -212,7 +235,11 @@ def start_visualizer(transport, settings, zones: dict, state_max_age_sec: float)
         print(f"[visualize] 3D view disabled: {problem}. Detection continues.", flush=True)
         return None
 
-    init = viewer_init(settings, zones, state_max_age_sec)
+    if not hasattr(geofences, "snapshot"):
+        from anomaly_detection.geofences import GeofenceState  # Fixed zones: a state that never changes.
+        geofences = GeofenceState(geofences)
+    current = geofences.snapshot()
+    init = viewer_init(settings, current.zones, state_max_age_sec, current.version)
     parent_sock, child_sock = socket.socketpair()
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in (REPO_ROOT, os.environ.get("PYTHONPATH")) if p))
     try:
@@ -233,4 +260,4 @@ def start_visualizer(transport, settings, zones: dict, state_max_age_sec: float)
     def lookup(device_id, max_age_sec):
         return transport.device_state(device_id, max_age_sec=max_age_sec)
 
-    return Visualizer(process, conn, settings.devices, lookup, state_max_age_sec)
+    return Visualizer(process, conn, settings.devices, lookup, state_max_age_sec, geofences)

@@ -141,7 +141,8 @@ the same person are merged into one anomaly and published over Zenoh.
   - Uses a 2-second history window.
   - Requires at least 80% of valid map-frame `(x, y)` observations to lie inside
     a configured geofence.
-  - Geofences are defined as 2D polygons in `config/geofences.yaml`.
+  - Geofences are 2D polygons, starting from `config/geofences.yaml` and refreshed from
+    `mission_manager` every second while running (changes are written back to that file).
   - A person must have a full 2 seconds of history before an anomaly can be
     confirmed.
 
@@ -246,7 +247,7 @@ configured device at once, in the map frame (metres, equal XYZ scale):
   yaw, labelled with device ID and map X/Y
 - each camera's horizontal FOV sector on the ground, from `config/temporal_resampler.yaml` (the same
   parsed `fov_deg` / `fov_range_m` the V1.2 FOV filter uses; `status.fov_*` in the device state is ignored)
-- the geofences the trespassing detector loaded, with their names
+- the geofences the trespassing detector currently uses, with their names; the side panel shows their version
 - the processed skeletons, i.e. the normalized frames handed to the detectors (after ID stabilization,
   FOV filtering and interpolation), labelled `device_id / person_id`
 - people with an active anomaly in the registry: red ring and anomaly types; the side panel lists

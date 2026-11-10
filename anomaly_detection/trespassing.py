@@ -64,28 +64,22 @@ class TrespassingDetector(object):
         self._first_seen_ns: dict[int, int] = {}
         self._last_seen_ns: dict[int, int] = {}
 
-    def set_zones(self, zones: dict) -> None:
-        """Swap in a new zone set (whole, never mutated). The next detect() re-judges its whole window
-        against it; active state and timers are kept, so a person still inside keeps the same event."""
-        self.zones = zones
-
-    def in_restricted_zone(self, person, zones: dict | None = None) -> bool | None:
+    def in_restricted_zone(self, person) -> bool | None:
         """Inside any zone; None when the person's map XY is unknown."""
         if person.position is None:
             return None
         x, y = person.position
-        return any(point_in_polygon(x, y, p) for p in (self.zones if zones is None else zones).values())
+        return any(point_in_polygon(x, y, p) for p in self.zones.values())
 
     def detect(self, history, now_ns: int) -> list:
         """Evaluate the last WINDOW_SEC of the shared history (read-only) at source time now_ns."""
-        zones = self.zones  # One zone set for the whole evaluation.
         events = []
         for person_id, track in tracks_by_person(history.snapshot(now_ns - WINDOW_NS, now_ns)).items():
             self._last_seen_ns[person_id] = track[-1][0]
             if now_ns - self._first_seen_ns.setdefault(person_id, track[0][0]) < WINDOW_NS:
                 continue  # Not confirmed until a full WINDOW_SEC of history exists.
             # One vote per grid cell of (now - WINDOW, now]; absent or unknown cells are never positive.
-            votes = [self.in_restricted_zone(person, zones) for ts_ns, person in track if ts_ns > now_ns - WINDOW_NS]
+            votes = [self.in_restricted_zone(person) for ts_ns, person in track if ts_ns > now_ns - WINDOW_NS]
             if all(v is None for v in votes):
                 continue  # Position unknown for the whole window: no new alarm, and no evidence of leaving.
             ratio = min(sum(v is True for v in votes), self.window_cells) / self.window_cells

@@ -153,9 +153,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         super().__init__()
         self._conn = conn
         self._fov = init["devices"]                 # device_id -> {"fov_deg", "fov_range_m"} (filter's config)
-        self._zones = {}                            # zone_id -> [(x, y), ...] currently drawn
-        self._zones_version = None
-        self._zone_items: list = []                 # GL items of the drawn geofences (outline, fill, label)
+        self._zones = init["zones"]
         self._stale_sec = init["stale_sec"]
         self._state_max_age_sec = init["state_max_age_sec"]
         self._snapshot = {"frames": {}, "anomalies": (), "states": {}}
@@ -180,7 +178,6 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._build_static_scene()
 
         self.setCentralWidget(self._build_layout())
-        self.set_zones(init.get("zones_version", 1), init["zones"])
         self.status = QtWidgets.QLabel()
         self.status.setWordWrap(True)
         self.statusBar().addWidget(self.status, 1)
@@ -208,9 +205,6 @@ class ViewerWindow(QtWidgets.QMainWindow):
         help_label = QtWidgets.QLabel(HELP.replace("   |   ", "\n"))
         help_label.setStyleSheet("color: gray;")
         layout.addWidget(help_label)
-        self.geofence_label = QtWidgets.QLabel()
-        self.geofence_label.setWordWrap(True)
-        layout.addWidget(self.geofence_label)
 
         layout.addWidget(QtWidgets.QLabel("<b>Devices</b>"))
         self.devices_table = self._table(["Device", "Skeletons", "Camera / FOV"])
@@ -255,37 +249,22 @@ class ViewerWindow(QtWidgets.QMainWindow):
         origin = gl.GLTextItem(pos=(0.08, -0.35, 0.0), text="map origin (0, 0)", font=self._font, color=TEXT_SECONDARY)
         self.view.addItem(origin)
 
-    def set_zones(self, version: int, zones: dict) -> bool:
-        """Replace every drawn geofence with `zones` (may be empty) when `version` is new. Keeps the camera:
-        the grid follows on the next tick, the view only re-fits if the user never moved it."""
-        if version == self._zones_version:
-            return False
-        for item in self._zone_items:
-            self.view.removeItem(item)
-        self._zone_items = []
-        self._zones = {name: [tuple(p) for p in polygon] for name, polygon in zones.items()}
-        self._zones_version = version
         for name, polygon in self._zones.items():
             ring = np.array([[x, y, OUTLINE_Z] for x, y in polygon + polygon[:1]])
             outline = gl.GLLinePlotItem(pos=ring, mode="line_strip", width=2, antialias=True, color=ZONE_EDGE)
             outline.setDepthValue(0)
-            self._zone_items.append(outline)
+            self.view.addItem(outline)
             faces = scene.triangulate(polygon)
             if faces:
                 vertexes = np.array([[x, y, FILL_Z] for x, y in polygon])
                 fill = gl.GLMeshItem(meshdata=gl.MeshData(vertexes=vertexes, faces=np.array(faces, dtype=np.int32)),
                                      color=ZONE_FILL, smooth=False, shader=None, glOptions=GROUND_FILL_GL)
                 fill.setDepthValue(-6)
-                self._zone_items.append(fill)
+                self.view.addItem(fill)
             cx, cy = np.mean(np.array(polygon), axis=0)
             label = gl.GLTextItem(pos=(cx, cy, LABEL_Z), text=name, font=self._font, color=_rgb255(ZONE_EDGE))
             label.setDepthValue(10)
-            self._zone_items.append(label)
-        for item in self._zone_items:
-            self.view.addItem(item)
-        names = ", ".join(sorted(self._zones)) or "none"
-        self.geofence_label.setText(f"<b>Geofences</b> v{version}: {len(self._zones)} zone(s) ({names})")
-        return True
+            self.view.addItem(label)
 
     # --- view control ---
 
@@ -334,9 +313,6 @@ class ViewerWindow(QtWidgets.QMainWindow):
                     latest = data
             if latest is not None:
                 self._snapshot = latest
-                geofences = latest.get("geofences")
-                if geofences is not None:
-                    self.set_zones(geofences["version"], geofences["zones"])
                 self._conn.send(("ack", None))
         except (EOFError, OSError):
             self._closing = True  # The detector exited or closed us.

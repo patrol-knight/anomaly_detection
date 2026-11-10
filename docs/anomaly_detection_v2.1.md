@@ -19,7 +19,7 @@ degrade time, stale-person and silent-device handling, and the publish contract.
 | Published `x`, `y` | position of the newest observation | XY of the **current** frame; none → new alarm **postponed** |
 | `main.run` on V1.1 frames | every frame with a person skipped (schema gap) | all valid frames reach the detectors |
 | Error logging | malformed input and bugs logged alike, frame skipped | malformed input dropped; **internal errors logged and re-raised** |
-| Geofences | static `config/geofences.yaml` | live: polled from `mission_manager` every 1 s, applied without restart (§10) |
+| Geofences | static `config/geofences.yaml` | unchanged (dynamic zones: issue #10) |
 
 Unchanged on purpose: windows (2 s / 30 s), the 80 % threshold, evaluation rates (5 / 5 / 1 Hz of
 source time), the 2 s full-history requirement, point-in-polygon and its boundary rule, the
@@ -38,7 +38,7 @@ flowchart LR
     DD["DeviceDetectors.update<br/>parse_normalized_frame<br/>+ map XY per person"]
     HB["shared history<br/>RawTemporalBuffer 2 s"]
     L["LyingDown @ 5 Hz"]
-    T["Trespassing @ 5 Hz<br/>latest GeofenceState zones"]
+    T["Trespassing @ 5 Hz<br/>static geofences.yaml"]
     M["Loitering @ 1 Hz<br/>own 30 s TXY samples"]
     G["AnomalyRegistry.sync<br/>(device_id, person_id) -> UUID"]
     P["ZenohTransport.publish_anomaly<br/>anomalies/{id}/state<br/>new: immediately, then 1 Hz"]
@@ -273,27 +273,12 @@ Constants (code, not user config):
 
 ## 10. Geofence source
 
-Start-up zones come from `config/geofences.yaml` (CLI `--geofence-config`), parsed by
-`parse_restricted_zones` (`frame_id` must be `map`, ≥ 3 finite vertices) into a `GeofenceState`
-(`anomaly_detection/geofences.py`, version 1). The same path is passed to `ZenohTransport` as
-`geofence_path`.
-
-A `GeofencePoller` thread calls `ZenohTransport.fetch_geofences()` once right after connecting and then
-every `GEOFENCE_POLL_SEC` (1 s, start to start; one query at a time, a slow query is never made up). Each
-reply is a full zone set and replaces the previous one whole (added, changed, removed zones; `{}` = no
-zones). The version goes up only when the set really changes, logged as
-`[geofence] updated to vN, K restricted zone(s): ...`. A failed query or invalid set keeps the last good
-one. The transport writes changed zones back to the same YAML, so they survive a restart.
-
-The main loop takes the latest snapshot before processing each skeleton frame and hands it to every
-device's `TrespassingDetector` (and to devices created later); each evaluation reads one snapshot only.
-The `--visualize` sender thread reads the state directly and puts zones + version into every snapshot,
-so the 3D view updates even while no skeleton frame arrives.
-
-The detector re-votes the stored XY history against the current zones on every evaluation, so a zone
-change applies retroactively to the whole 2 s window: a person already inside a new zone for 2 s alarms
-at the next evaluation, one no longer inside clears there. History, timers and active state are not
-reset, so a person who stays inside keeps the same anomaly ID.
+Zones come only from `config/geofences.yaml` (CLI `--geofence-config`), parsed once at start-up by
+`parse_restricted_zones` (`frame_id` must be `map`, ≥ 3 finite vertices). There is no Zenoh zone
+query or subscription. Changing zones means restarting the process, and in Docker, rebuilding the
+image (the file is copied in). Dynamic zones from `mission_manager` are tracked in issue #10. Note
+for that work: the detector re-votes the stored XY history against the current zones on every
+evaluation, so a zone change applies retroactively to the whole 2 s window.
 
 ## 11. Synthetic experiment
 

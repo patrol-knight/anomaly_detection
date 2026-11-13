@@ -30,7 +30,6 @@ CAMERA_COLOUR = (0.55, 0.80, 1.00, 1.0)
 ZONE_FILL = (1.00, 0.45, 0.20, 0.07)
 ZONE_EDGE = (1.00, 0.55, 0.25, 0.90)
 ANOMALY_RGB = (255, 70, 70)
-ANOMALY_RING = (1.00, 0.25, 0.25, 1.0)
 TEXT_SECONDARY = (175, 185, 200)
 # Ground fills: blended, but no depth test/write, so overlapping FOV sectors and geofences never z-fight
 # and never hide anything; they are drawn right after the grid (depth values -6/-5) and under the rest.
@@ -40,6 +39,10 @@ GROUND_FILL_GL = {
 }
 HELP = ("Left-drag: rotate   |   Middle-drag, right-drag or Ctrl+left-drag: pan   |   Wheel: zoom\n"
         "R: reset to the default view   |   F: fit the whole scene (keeps the angle)")
+
+
+def _html(text) -> str:
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _rgb255(rgb) -> tuple:
@@ -70,41 +73,55 @@ class SceneView(gl.GLViewWidget):
 
 
 class PersonItems(object):
-    """GL items of one displayed (device_id, person_id)."""
+    """GL items of one displayed (device_id, person_id): skeleton in its own colour, plus one ground ring and
+    one label per anomaly type, each coloured by that type's own AI state (never a shared colour)."""
+
+    LABEL_ANGLE_DEG = {"lying_down": -35.0, "trespassing": -90.0, "loitering": -145.0}
 
     def __init__(self, view: gl.GLViewWidget, font: QtGui.QFont, bold: QtGui.QFont) -> None:
         self.bones = gl.GLLinePlotItem(mode="lines", width=3, antialias=True)
         self.joints = gl.GLScatterPlotItem(size=5, pxMode=True)
-        self.ring = gl.GLLinePlotItem(mode="line_strip", width=3, antialias=True, color=ANOMALY_RING)
         self.label = gl.GLTextItem(font=font)
-        self.alarm = gl.GLTextItem(font=bold, color=ANOMALY_RGB)
-        self.items = (self.bones, self.joints, self.ring, self.label, self.alarm)
-        for depth, item in zip((5, 6, 4, 10, 10), self.items):
+        self.rings = {t: gl.GLLinePlotItem(mode="line_strip", width=4, antialias=True) for t in scene.RING_RADIUS_M}
+        self.tags = {t: gl.GLTextItem(font=bold) for t in scene.RING_RADIUS_M}
+        self.items = (self.bones, self.joints, self.label, *self.rings.values(), *self.tags.values())
+        for depth, item in zip((5, 6, 10, 4, 4, 4, 10, 10, 10), self.items):
             item.setDepthValue(depth)
             view.addItem(item)
 
-    def update(self, key, person, colour, anomaly) -> None:
+    def update(self, key, person, colour, anomaly, now: float) -> None:
         points, segments, anchor, ground = scene.person_geometry(person)
+        type_views = {tv.anomaly_type: tv for tv in (anomaly.type_views if anomaly is not None else ())}
+        shown = {t: tv for t, tv in type_views.items() if scene.type_visible(tv, now)}
         rgba = (*colour, 1.0)
         self.bones.setData(pos=segments if len(segments) else np.zeros((0, 3)), color=rgba,
-                           width=5 if anomaly else 3)
+                           width=5 if shown else 3)
         self.bones.setVisible(len(segments) > 0)
-        self.joints.setData(pos=points if len(points) else np.zeros((0, 3)), color=rgba, size=6 if anomaly else 5)
+        self.joints.setData(pos=points if len(points) else np.zeros((0, 3)), color=rgba, size=6 if shown else 5)
         self.joints.setVisible(len(points) > 0)
 
         self.label.setVisible(anchor is not None)
-        self.alarm.setVisible(anchor is not None and anomaly is not None)
         if anchor is not None:
-            self.label.setData(pos=anchor, text=f"{key[0]} / {key[1]}", color=_rgb255(colour))
-            if anomaly is not None:
-                text = ", ".join(anomaly.types) + ("  (resolved)" if anomaly.resolved else "")
-                self.alarm.setData(pos=anchor + np.array([0.0, 0.0, 0.3]), text=text)
+            resolved = "  (operator resolved)" if anomaly is not None and anomaly.resolved else ""
+            self.label.setData(pos=anchor, text=f"{key[0]} / P{key[1]}{resolved}", color=_rgb255(colour))
 
-        self.ring.setVisible(anomaly is not None and ground is not None)
-        if anomaly is not None and ground is not None:
-            angles = np.linspace(0.0, 2.0 * math.pi, 49)
-            self.ring.setData(pos=np.column_stack([ground[0] + 0.6 * np.cos(angles), ground[1] + 0.6 * np.sin(angles),
-                                                   np.full(len(angles), OUTLINE_Z + 0.01)]))
+        angles = np.linspace(0.0, 2.0 * math.pi, 61)
+        for anomaly_type, ring in self.rings.items():
+            tv = shown.get(anomaly_type)
+            tag = self.tags[anomaly_type]
+            visible = tv is not None and ground is not None
+            ring.setVisible(visible)
+            tag.setVisible(visible)
+            if not visible:
+                continue
+            rgb = scene.type_rgb(tv, now)
+            radius = scene.RING_RADIUS_M[anomaly_type]
+            ring.setData(pos=np.column_stack([ground[0] + radius * np.cos(angles), ground[1] + radius * np.sin(angles),
+                                              np.full(len(angles), OUTLINE_Z + 0.01)]), color=(*rgb, 1.0))
+            a = math.radians(self.LABEL_ANGLE_DEG[anomaly_type])
+            tag.setData(pos=(ground[0] + (radius + 0.08) * math.cos(a), ground[1] + (radius + 0.08) * math.sin(a),
+                             LABEL_Z), text=f"{scene.TYPE_SHORT[anomaly_type]} {tv.ai_status.upper()}",
+                        color=_rgb255(rgb))
 
     def remove(self, view: gl.GLViewWidget) -> None:
         for item in self.items:
@@ -156,7 +173,9 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._zones = init["zones"]
         self._stale_sec = init["stale_sec"]
         self._state_max_age_sec = init["state_max_age_sec"]
-        self._snapshot = {"frames": {}, "anomalies": (), "states": {}}
+        self._snapshot = {"frames": {}, "anomalies": (), "states": {}, "published": (), "notices": ()}
+        self._last_ai_html = None
+        self._last_publish_html = None
         self._colours = scene.ColourAllocator()
         self._persons: dict = {}                    # (device_id, person_id) -> PersonItems
         self._cameras: dict = {}                    # device_id -> CameraItems
@@ -211,9 +230,15 @@ class ViewerWindow(QtWidgets.QMainWindow):
         layout.addWidget(self.devices_table, 1)
         self.anomaly_title = QtWidgets.QLabel()
         layout.addWidget(self.anomaly_title)
-        self.anomaly_table = self._table(["Type", "Device", "Person", "Conf", "Since", "Skeleton", "State",
+        self.anomaly_table = self._table(["Type", "Device", "Person", "Conf", "AI", "Since", "Skeleton", "State",
                                           "Degrade", "ID"])
-        layout.addWidget(self.anomaly_table, 3)
+        layout.addWidget(self.anomaly_table, 2)
+        layout.addWidget(QtWidgets.QLabel("<b>AI confirmation</b> (local only, never published)"))
+        self.ai_panel = self._text_panel()
+        layout.addWidget(self.ai_panel, 4)
+        layout.addWidget(QtWidgets.QLabel("<b>Publish status</b> (anomalies/{id}/state, this process)"))
+        self.publish_panel = self._text_panel()
+        layout.addWidget(self.publish_panel, 2)
 
         splitter = QtWidgets.QSplitter()
         splitter.addWidget(self.view)
@@ -221,6 +246,15 @@ class ViewerWindow(QtWidgets.QMainWindow):
         splitter.setStretchFactor(0, 1)
         splitter.setSizes([1000, 580])
         return splitter
+
+    @staticmethod
+    def _text_panel() -> QtWidgets.QTextBrowser:
+        panel = QtWidgets.QTextBrowser()
+        panel.setReadOnly(True)
+        panel.setLineWrapMode(QtWidgets.QTextEdit.LineWrapMode.WidgetWidth)  # wrap, never truncate
+        panel.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        panel.setStyleSheet("QTextBrowser { background: #14161c; color: #d8dce4; border: 1px solid #333; }")
+        return panel
 
     @staticmethod
     def _table(headers) -> QtWidgets.QTreeWidget:
@@ -334,6 +368,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
             problems.append("Scene has grown since the view was fitted: press F to fit it.")
         statuses, visible = self._update_persons(now)
         self._update_tables(statuses, visible, now)
+        self._update_ai_panels(now)
         problems += [f"{d}: skeletons cleared, {s}." for d, (s, stale) in statuses.items() if stale]
         for device_id, items in self._cameras.items():
             items.set_stale(statuses.get(device_id, ("", False))[1])
@@ -383,7 +418,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
             items = self._persons.get(key)
             if items is None:
                 items = self._persons[key] = PersonItems(self.view, self._font, self._bold)
-            items.update(key, person, self._colours.colour(key, wanted.keys()), anomalies.get(key))
+            items.update(key, person, self._colours.colour(key, wanted.keys()), anomalies.get(key), now)
         return statuses, set(wanted)
 
     def _update_tables(self, statuses: dict, visible: set, now: float) -> None:
@@ -391,9 +426,10 @@ class ViewerWindow(QtWidgets.QMainWindow):
         device_rows = [(d, s, self._camera_status.get(d, "")) for d, (s, _) in statuses.items()]
         anomaly_rows = []
         for a in sorted(self._snapshot["anomalies"], key=lambda a: (a.device_id, a.person_id)):
+            ai = {tv.anomaly_type: tv.ai_status for tv in a.type_views}
             for anomaly_type, confidence in a.confidences:
                 anomaly_rows.append((
-                    anomaly_type, a.device_id, str(a.person_id), f"{confidence:.2f}",
+                    anomaly_type, a.device_id, str(a.person_id), f"{confidence:.2f}", ai.get(anomaly_type, "-"),
                     f"{max(0.0, wall - a.detected_at):.0f} s",
                     "visible" if (a.device_id, a.person_id) in visible else "not visible",
                     "resolved" if a.resolved else "published", f"{a.degrade_sec:.1f} s",
@@ -405,8 +441,40 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._last_tables = tables
         self._fill(self.devices_table, device_rows)
         self._fill(self.anomaly_table, anomaly_rows, highlight=True)
-        count = len(self._snapshot["anomalies"])
-        self.anomaly_title.setText(f"<b>Active anomalies</b> (registry): {count} person(s), {len(anomaly_rows)} type(s)")
+        count = sum(1 for a in self._snapshot["anomalies"] if a.types)
+        self.anomaly_title.setText(f"<b>Published anomalies</b> (registry): {count} person(s), "
+                                   f"{len(anomaly_rows)} type(s)")
+
+    def _update_ai_panels(self, now: float) -> None:
+        rows, hidden = scene.ai_rows(self._snapshot["anomalies"], self._snapshot.get("notices", ()), now)
+        parts = []
+        for device_id, person_id, anomaly_type, status, hint, reason, rgb in rows:
+            colour = "#%02x%02x%02x" % _rgb255(rgb)
+            label = "NOTE" if status == "notice" else status.upper()
+            line = (f"<div style='margin-bottom:6px'><b>{_html(device_id)} / P{person_id}</b> · "
+                    f"{_html(anomaly_type)} · <b style='color:{colour}'>{label}</b>")
+            if hint:
+                line += f" <span style='color:#9aa3b2'>— {_html(hint)}</span>"
+            if reason:
+                line += f"<br><i style='color:{colour}'>{_html(reason)}</i>"
+            parts.append(line + "</div>")
+        if hidden:
+            parts.append(f"<div style='color:#9aa3b2'>+{hidden} more</div>")
+        html = "".join(parts) or "<span style='color:#9aa3b2'>no anomaly under review</span>"
+        if html != self._last_ai_html:
+            self._last_ai_html = html
+            self.ai_panel.setHtml(html)
+
+        lines = []
+        for anomaly_id, at, types, confidence in sorted(self._snapshot.get("published", ()), key=lambda e: -e[1]):
+            age = now - at
+            state = "publishing" if age <= 1.6 else f"not published for {age:.0f} s"
+            lines.append(f"<div><b>{anomaly_id[:8]}</b> types=[{_html(', '.join(types))}] conf {confidence:.2f} "
+                         f"<span style='color:#9aa3b2'>— {state}</span></div>")
+        html = "".join(lines[:6]) or "<span style='color:#9aa3b2'>nothing published recently</span>"
+        if html != self._last_publish_html:
+            self._last_publish_html = html
+            self.publish_panel.setHtml(html)
 
     @staticmethod
     def _fill(table: QtWidgets.QTreeWidget, rows, highlight: bool = False) -> None:

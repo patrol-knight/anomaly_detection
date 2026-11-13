@@ -20,22 +20,122 @@ DEFAULT_HALF_SPAN_M = 5.0 # Scene extent around the map origin when no camera or
 ARC_STEP_DEG = 3.0        # FOV arc tessellation.
 
 
+# AI confirmation display policy (monotonic seconds since the AI decision). Not user-facing config.
+DENY_SHOW_SEC = 2.0       # a denied type is shown red (blinking) this long, then hidden; suppression continues
+CONFIRM_REASON_SEC = 5.0  # a confirm explanation is shown this long; the green marker stays until the event ends
+NOTICE_SEC = 5.0          # short notices (ignored late result, publishing stopped, ...)
+MAX_AI_ROWS = 8           # status rows in the side panel; the rest is summarised as "+N more"
+BLINK_HZ = 4.0
+RING_RADIUS_M = {"lying_down": 0.55, "trespassing": 0.80, "loitering": 1.05}  # one ring per type
+TYPE_SHORT = {"lying_down": "LYING", "trespassing": "TRESPASS", "loitering": "LOITER"}
+STATUS_RGB = {"pending": (0.62, 0.64, 0.68), "confirm": (0.25, 0.90, 0.35), "deny": (1.00, 0.22, 0.22)}
+
+
 # --- What the main loop hands over (picklable, immutable) ---
 
 @dataclass(frozen=True)
+class TypeView:
+    """One anomaly type of one person: rule state plus the local AI state (never published)."""
+
+    anomaly_type: str
+    rule_active: bool
+    published: bool           # in the published `types` right now
+    rule_score: float
+    combined: float           # pending: rule score; confirm: rule + 0.5 * (1 - rule)
+    ai_status: str            # pending | confirm | deny
+    stage: str                # pending detail: new, queued, requesting, retry_wait, failed, cancelled, insufficient
+    detail: str
+    explanation: str
+    stage_since: float        # monotonic
+    decided_at: float | None  # monotonic
+    retry_at: float | None    # monotonic
+
+
+@dataclass(frozen=True)
 class AnomalyView:
-    """One registry entry, copied on the detection thread. One per (device_id, person_id)."""
+    """One person's anomaly state, copied on the detection thread. One per (device_id, person_id)."""
 
     device_id: str
     person_id: int
-    anomaly_id: str
+    anomaly_id: str           # "" when nothing is published for this person (e.g. every type denied)
     types: tuple              # sorted anomaly types, as published
-    confidences: tuple        # ((type, confidence), ...) in `types` order
+    confidences: tuple        # ((type, confidence), ...) in `types` order (published combined scores)
     detected_at: float        # host wall clock (registry clock)
     resolved: bool            # operator resolved: tracked but no longer published
     x: float                  # newest observation, map metres (as published)
     y: float
     degrade_sec: float
+    type_views: tuple = ()    # TypeView per rule-active or denied type, sorted by type
+
+
+def type_visible(tv: TypeView, now: float) -> bool:
+    """Marker shown? pending/confirm while the rule is active; deny only DENY_SHOW_SEC after the decision."""
+    if tv.ai_status == "deny":
+        return tv.decided_at is not None and 0.0 <= now - tv.decided_at <= DENY_SHOW_SEC
+    return tv.rule_active
+
+
+def type_rgb(tv: TypeView, now: float) -> tuple:
+    """Status colour; a fresh deny blinks between full and dim red."""
+    rgb = STATUS_RGB.get(tv.ai_status, STATUS_RGB["pending"])
+    if tv.ai_status == "deny" and tv.decided_at is not None and int((now - tv.decided_at) * BLINK_HZ * 2) % 2:
+        return tuple(0.45 * c for c in rgb)
+    return rgb
+
+
+def stage_text(tv: TypeView, now: float) -> str:
+    """Short pending hint. These are not AI states: the state stays pending."""
+    age = max(0.0, now - tv.stage_since)
+    if tv.stage == "new":
+        return "submitting"
+    if tv.stage == "queued":
+        return f"queued {age:.0f} s"
+    if tv.stage == "requesting":
+        return f"requesting AI review {age:.1f} s"
+    if tv.stage == "retry_wait":
+        left = max(0.0, (tv.retry_at or now) - now)
+        return f"retry in {left:.0f} s ({tv.detail.split(';')[0]})"
+    if tv.stage == "insufficient":
+        return "insufficient evidence"
+    if tv.stage in ("failed", "cancelled"):
+        return tv.detail
+    return tv.detail or tv.stage
+
+
+def ai_rows(anomalies, notices, now: float) -> tuple:
+    """(rows, hidden): the side panel's AI status rows, newest decisions first, at most MAX_AI_ROWS.
+
+    Row: (device_id, person_id, anomaly_type, status, hint, explanation or "", rgb). Explanations follow the
+    display windows: confirm CONFIRM_REASON_SEC, deny DENY_SHOW_SEC; an insufficient-evidence note stays while
+    pending. Notices are shown NOTICE_SEC.
+    """
+    rows = []
+    for a in anomalies:
+        for tv in a.type_views:
+            if tv.ai_status == "deny" and tv.rule_active and not type_visible(tv, now):
+                # Red marker and reason are gone after DENY_SHOW_SEC; a grey line shows the suppression lasts.
+                rows.append((-(tv.decided_at or 0.0), (a.device_id, a.person_id, tv.anomaly_type, "suppressed",
+                                                        "denied earlier; rule still true; not published, no new "
+                                                        "request", "", (0.55, 0.57, 0.62))))
+                continue
+            if not type_visible(tv, now):
+                continue
+            since = now - (tv.decided_at if tv.decided_at is not None else tv.stage_since)
+            if tv.ai_status == "confirm":
+                hint, reason = "published (same id)" if tv.published else "", tv.explanation if since <= CONFIRM_REASON_SEC else ""
+            elif tv.ai_status == "deny":
+                hint, reason = "removed from published types", tv.explanation
+            else:
+                hint, reason = stage_text(tv, now), tv.explanation if tv.stage == "insufficient" else ""
+            order = -(tv.decided_at if tv.decided_at is not None else tv.stage_since)
+            rows.append((order, (a.device_id, a.person_id, tv.anomaly_type, tv.ai_status, hint, reason,
+                                 STATUS_RGB.get(tv.ai_status, STATUS_RGB["pending"]))))  # text never blinks
+    for at, device_id, person_id, anomaly_type, text in notices:
+        if 0.0 <= now - at <= NOTICE_SEC:
+            rows.append((-at, (device_id, person_id, anomaly_type, "notice", text, "", (0.75, 0.75, 0.80))))
+    rows.sort(key=lambda r: r[0])
+    shown = tuple(r for _, r in rows[:MAX_AI_ROWS])
+    return shown, max(0, len(rows) - MAX_AI_ROWS)
 
 
 @dataclass(frozen=True)

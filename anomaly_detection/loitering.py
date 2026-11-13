@@ -3,7 +3,10 @@ from collections import deque
 
 from temporal.frames import to_ns
 
-from .common import AnomalyEvent, apply_decision, forget_stale, make_event, tracks_by_person
+from .common import (
+    OUTCOME_ACTIVE, OUTCOME_NORMAL, OUTCOME_UNKNOWN, AnomalyEvent, apply_decision, forget_stale, make_event,
+    tracks_by_person,
+)
 
 # Algorithm hyperparameters. Not user-facing config.
 EVAL_HZ = 1.0
@@ -25,6 +28,8 @@ class LoiteringDetector(object):
         self._samples: dict[int, deque] = {}
         self._first_seen_ns: dict[int, int] = {}
         self._last_seen_ns: dict[int, int] = {}
+        # person_id -> (ts_ns, OUTCOME_*) of its latest evaluation; read-only for AI confirmation.
+        self.last_outcome: dict[int, tuple] = {}
 
     def _store_latest_samples(self, history, now_ns: int) -> None:
         for person_id, track in tracks_by_person(history.snapshot(now_ns - EVAL_PERIOD_NS, now_ns)).items():
@@ -41,6 +46,7 @@ class LoiteringDetector(object):
         self.active.pop(person_id, None)
         self._samples.pop(person_id, None)
         self._first_seen_ns.pop(person_id, None)
+        self.last_outcome.pop(person_id, None)
 
     def detect(self, history, now_ns: int) -> list:
         """Store each person's latest TXY sample, then evaluate the last HISTORY_SEC of samples."""
@@ -54,9 +60,13 @@ class LoiteringDetector(object):
                 samples.popleft()
             # A just-seen person would trivially "stay" near its own anchor; judge full windows only.
             if not samples or now_ns - self._first_seen_ns[person_id] < HISTORY_NS:
+                self.last_outcome[person_id] = (now_ns, OUTCOME_UNKNOWN)
                 continue
             _, anchor_x, anchor_y = samples[0]
             ratio = sum(math.dist((x, y), (anchor_x, anchor_y)) <= RADIUS_M for _, x, y in samples) / len(samples)
+            # NORMAL needs this evaluation's own sample (current XY known); an older sample is not evidence.
+            self.last_outcome[person_id] = (now_ns, OUTCOME_ACTIVE if ratio >= RATIO_THRESHOLD
+                                            else OUTCOME_NORMAL if samples[-1][0] == now_ns else OUTCOME_UNKNOWN)
             event = apply_decision(
                 self.active, person_id, ratio >= RATIO_THRESHOLD,
                 lambda: self._event(person_id, samples, now_ns, ratio),

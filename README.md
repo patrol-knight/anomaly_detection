@@ -7,7 +7,7 @@ publishes anomalies over Zenoh.
 
 ```
 anomaly_detection
-├── anomaly_detection/      # rule-based detectors and the active-anomaly registry
+├── anomaly_detection/      # rule-based detectors, the active-anomaly registry, AI confirmation
 ├── transport/              # Zenoh transport package (ZenohTransport)
 ├── docs/                   # transport guide and topic formats
 ├── experiment/             # publishes fake anomalies to test the transport
@@ -114,6 +114,13 @@ the top of `temporal/joint_repair.py`. A per-device summary line (`joint repair 
 is logged at WARNING at most every 30 s. See
 [`docs/temporal_resampler_v1.3.md`](./docs/temporal_resampler_v1.3.md). Not yet covered by tests or
 live validation.
+
+## AI Confirmation
+
+Each new rule-based anomaly type is also reviewed asynchronously by Claude (`claude-opus-5-5`). The verdict
+(pending / confirm / deny) is local only: the published JSON is unchanged, and a denied type is simply removed
+from `types`. The key is read at start-up from `--claude-api-key-file`, `$CLAUDE_API_KEY_FILE` or
+`../anomaly_model/claude_api_key`. See [docs/ai_confirmation.md](docs/ai_confirmation.md).
 
 ## Rule-based Anomaly Detection
 

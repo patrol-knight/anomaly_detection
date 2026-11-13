@@ -11,6 +11,13 @@ MIN_POSITION_JOINTS = 3  # Finite-XYZ joints needed for a person's map XY; fewer
 
 STALE_NS = to_ns(STALE_SEC)
 
+# Per-evaluation outcome of one (person, type), recorded for the AI-confirmation state only. It never feeds
+# back into a detector. NORMAL needs enough valid data: missing or occluded data is UNKNOWN, not normal.
+OUTCOME_ACTIVE = "active"    # the window passed the rule
+OUTCOME_NORMAL = "normal"    # evaluated on enough valid data and the rule did not pass
+OUTCOME_UNKNOWN = "unknown"  # not judged: too little history, too little valid data, or absent now
+NORMAL_MIN_VALID_FRACTION = 0.80  # valid observations needed in the window for a NORMAL outcome
+
 
 # --- Detector input: one normalized V1.1 frame as the detectors see it ---
 
@@ -114,6 +121,16 @@ def apply_decision(active: dict, person_id: int, passed: bool, make) -> AnomalyE
     if event is None:
         return None
     return event if update_active(active, person_id, event) else None
+
+
+def window_outcome(passed: bool, valid: int, total: int, present_now: bool) -> str:
+    """ACTIVE when the rule passed; NORMAL only with >= NORMAL_MIN_VALID_FRACTION valid data and the person
+    present in the evaluated frame; otherwise UNKNOWN."""
+    if passed:
+        return OUTCOME_ACTIVE
+    if present_now and total > 0 and valid >= NORMAL_MIN_VALID_FRACTION * total:
+        return OUTCOME_NORMAL
+    return OUTCOME_UNKNOWN
 
 
 def forget_stale(last_seen_ns: dict, now_ns: int) -> list:

@@ -11,3 +11,4 @@ requirements-dev.txt
 .pytest_cache//experiment/
 
 /experiment
+/experiments/

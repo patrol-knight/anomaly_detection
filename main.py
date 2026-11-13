@@ -3,6 +3,8 @@
 import os
 import time
 import logging
+import threading
+from collections import deque
 from queue import Queue
 
 import argparse
@@ -14,18 +16,36 @@ from anomaly_detection import (
     parse_restricted_zones,
 )
 from anomaly_detection import loitering, lying_down, trespassing
+from anomaly_detection.ai_confirmation import (
+    ClaudeReviewer, ReviewDispatcher, UnavailableReviewer, key_file_path, load_api_key,
+)
+from anomaly_detection.common import STALE_NS
+from anomaly_detection.evidence import (
+    EVIDENCE_SKELETON_SEC, POSITION_TYPES, geofence_hash, position_evidence, skeleton_evidence,
+)
+from anomaly_detection.position_history import PositionHistory
 from temporal import NormalizedFrameQueue, RawTemporalBuffer, ResamplerRouter, UnknownDeviceError, parse_resampler_config
-from temporal.frames import NS_PER_SEC, parse_map_frame
+from temporal.frames import NS_PER_SEC, parse_map_frame, to_ns
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config")
 DEFAULT_RESAMPLER_CONFIG = os.path.join(CONFIG_DIR, "temporal_resampler.yaml")
 DEFAULT_GEOFENCE_CONFIG = os.path.join(CONFIG_DIR, "geofences.yaml")
 
-# Longest look-back any detector reads from the shared normalized history.
-HISTORY_SEC = max(lying_down.WINDOW_SEC, trespassing.WINDOW_SEC, 1.0 / loitering.EVAL_HZ)
+# Full-skeleton history per device: the detectors' windows (2 s) plus the AI evidence look-back (5 s), 8 s.
+HISTORY_SEC = 8.0
+assert HISTORY_SEC >= max(lying_down.WINDOW_SEC, trespassing.WINDOW_SEC, 1.0 / loitering.EVAL_HZ,
+                          EVIDENCE_SKELETON_SEC)
 REFRESH_HZ = 1.0                # Wall clock: re-publish every unresolved active anomaly.
 SILENT_DEVICE_SEC = 5.0         # Wall clock without raw frames before a device's state is dropped.
 DEVICE_STATE_MAX_AGE_SEC = 2.0  # Older device state skips the V1.2 FOV filter for that frame.
+MAINTENANCE_SEC = 0.5           # Wall clock: longest wait for a frame; AI results, retries, silent devices and
+                                # the view are handled at least this often, even with no skeleton input.
+FRAME_QUEUE_MAX = 64            # Receiver -> main loop hand-off; when full the oldest frame is dropped.
+DROP_LOG_SEC = 30.0             # Wall clock: at most one "frames dropped" line per this period.
+RECEIVER_JOIN_SEC = 2.0         # Shutdown: wait this long for the receiver thread once the transport is closed.
+SOURCE_RESET_SEC = 5.0          # A raw frame this far behind its device's newest source time = clock reset.
+PUBLISH_LOG_SEC = 10.0          # How long the view lists a recent publish.
+PUBLISH_LOG_MAX = 32
 
 
 def load_config(path: str) -> dict:
@@ -59,24 +79,71 @@ class Periodic(object):
 
 
 class DeviceDetectors(object):
-    """One device's read-only normalized-frame history and its detectors. person_id is per device."""
+    """One device's read-only normalized-frame history and its detectors. person_id is per device.
+
+    Two histories of the same resampled frames, both in fixed source-time windows: the full DetectorFrames
+    for HISTORY_SEC (detectors + skeleton evidence) and a light map-XY PositionHistory (loitering evidence).
+    """
 
     def __init__(self, device_id: str, zones: dict, target_fps: int) -> None:
+        self.device_id = device_id
+        self.zones = zones
+        self.target_fps = target_fps
         # History holds DetectorFrames (map-frame joints + derived XY) in the resampler's ordered buffer.
         self.history = RawTemporalBuffer(retention_sec=HISTORY_SEC)
+        self.positions = PositionHistory()
+        self.latest_ns: int | None = None
+        self._last_seen_ns: dict[int, int] = {}
         self.lying_down = Periodic(LyingDownDetector(device_id), lying_down.EVAL_HZ)
         self.trespassing = Periodic(TrespassingDetector(device_id, zones, target_fps), trespassing.EVAL_HZ)
         self.loitering = Periodic(LoiteringDetector(device_id), loitering.EVAL_HZ)
 
     def update(self, normalized_frame: dict) -> list:
-        """Returns rising-edge events (for logging); the registry syncs against active_observations()."""
+        """Returns rising-edge events (for logging); the registry syncs against active_observations().
+        Source time must increase; the caller starts a new device session when it does not."""
         frame = parse_normalized_frame(normalized_frame)
+        if self.latest_ns is not None and frame.ts_ns <= self.latest_ns:
+            raise ValueError("normalized timestamps went backwards: start a new device session")
+        self.latest_ns = frame.ts_ns
         self.history.append(frame)
         self.history.prune()
+        self.positions.append(frame)
+        for person in frame.persons:
+            self._last_seen_ns[person.person_id] = frame.ts_ns
         lying_events = self.lying_down.run(self.history, frame.ts_ns)
         trespassing_events = self.trespassing.run(self.history, frame.ts_ns)
         loitering_events = self.loitering.run(self.history, frame.ts_ns)
         return lying_events + trespassing_events + loitering_events
+
+    def outcomes(self) -> list:
+        """(person_id, type, ts_ns, outcome) of every evaluation made on the latest frame."""
+        return [
+            (person_id, anomaly_type, ts_ns, outcome)
+            for anomaly_type, periodic in (("lying_down", self.lying_down), ("trespassing", self.trespassing),
+                                           ("loitering", self.loitering))
+            for person_id, (ts_ns, outcome) in periodic.detector.last_outcome.items()
+            if ts_ns == self.latest_ns
+        ]
+
+    def tracked_persons(self) -> set:
+        """Person IDs seen within the detectors' STALE_SEC (source time)."""
+        return set(self._last_seen_ns)
+
+    def forget_stale_persons(self) -> list:
+        """Person IDs not seen for longer than the detectors' STALE_SEC (source time); forgotten here too."""
+        stale = [pid for pid, ts in self._last_seen_ns.items() if self.latest_ns - ts > STALE_NS]
+        for pid in stale:
+            del self._last_seen_ns[pid]
+        return stale
+
+    def evidence(self, key):
+        """Immutable evidence snapshot for a new episode, ending at the frame that started it."""
+        if key.anomaly_type in POSITION_TYPES:
+            return position_evidence(key.anomaly_type, self.device_id, key.person_id, self.positions,
+                                     self.latest_ns, self.target_fps)
+        zones = self.zones if key.anomaly_type == "trespassing" else None
+        return skeleton_evidence(key.anomaly_type, self.device_id, key.person_id, self.history, self.latest_ns,
+                                 self.target_fps, zones)
 
     def active_observations(self) -> list:
         """Latest observation of every currently active (person, type), across all three detectors."""
@@ -105,25 +172,217 @@ def forget_silent_devices(last_seen: dict, devices: dict, registry: AnomalyRegis
         print(f"[main] {device_id} silent for over {SILENT_DEVICE_SEC:.0f}s, dropped its detector state and anomalies")
 
 
-def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monotonic, visualize: bool = False) -> None:
-    """Main loop on a connected transport. Everything here runs on the caller's thread; `clock` is wall time.
+STREAM_END = object()  # Frame-source result: the skeleton stream has ended (transport closed).
+
+
+class SkeletonReceiver(object):
+    """Reads `transport.subscribe_skeletons()` on its own thread into a bounded queue for the main loop.
+
+    The transport's generator blocks until a frame arrives, so the main loop cannot read it directly and still
+    handle AI results while the stream is silent. This thread only moves decoded frames into a deque of
+    FRAME_QUEUE_MAX (oldest dropped when full, like the transport's own ring); it never touches the registry,
+    detectors or view. The main loop waits on it at most `timeout` seconds per get().
+
+    The thread ends when the stream ends, i.e. when the transport is closed (that undeclares the subscriber
+    and ends its iterator), or at the next frame after stop(). It is a daemon so it can never keep the
+    process alive; the owner closes the transport and then join()s it.
+    """
+
+    def __init__(self, transport, maxlen: int = FRAME_QUEUE_MAX) -> None:
+        self._frames = transport.subscribe_skeletons()  # Subscribe on the caller's thread: errors surface here.
+        self._items: deque = deque(maxlen=maxlen)
+        self._ready = threading.Condition()
+        self._stop = threading.Event()
+        self._ended = False
+        self._error: BaseException | None = None
+        self.dropped = 0
+        self._dropped_logged = 0
+        self._drop_logged_at: float | None = None
+        self._thread = threading.Thread(target=self._run, name="skeleton-receiver", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        try:
+            for frame in self._frames:
+                if self._stop.is_set():
+                    break
+                with self._ready:
+                    if len(self._items) == self._items.maxlen:
+                        self.dropped += 1
+                    self._items.append(frame)
+                    self._ready.notify()
+        except BaseException as exc:  # Handed to the main loop, which re-raises it as before.
+            self._error = exc
+        finally:
+            with self._ready:
+                self._ended = True
+                self._ready.notify_all()
+
+    def get(self, timeout: float):
+        """The oldest queued frame; None if none arrived within `timeout`; STREAM_END once the stream ended
+        and the queue is drained. Re-raises an error from the stream. Main thread only."""
+        with self._ready:
+            self._ready.wait_for(lambda: self._items or self._ended, timeout=timeout)
+            item = self._items.popleft() if self._items else (STREAM_END if self._ended else None)
+            dropped = self.dropped
+        self._log_drops(dropped)
+        if item is STREAM_END and self._error is not None:
+            raise self._error
+        return item
+
+    def _log_drops(self, dropped: int) -> None:
+        now = time.monotonic()
+        if dropped > self._dropped_logged and (self._drop_logged_at is None or now - self._drop_logged_at >= DROP_LOG_SEC):
+            print(f"[main] main loop fell behind: dropped {dropped - self._dropped_logged} oldest skeleton frame(s)")
+            self._dropped_logged, self._drop_logged_at = dropped, now
+
+    def stop(self) -> None:
+        """Ask the thread to end; it does at its next frame, or when the transport is closed."""
+        self._stop.set()
+
+    def join(self, timeout: float) -> bool:
+        """True once the thread has ended."""
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
+    @property
+    def alive(self) -> bool:
+        return self._thread.is_alive()
+
+
+class IteratorReceiver(object):
+    """Synchronous frame source for replays and tests whose iterator drives a fake clock: no thread, no
+    read-ahead. A None item from the iterator stands for an idle wait with no input."""
+
+    def __init__(self, frames) -> None:
+        self._frames = iter(frames)
+
+    def get(self, timeout: float):
+        return next(self._frames, STREAM_END)
+
+    def stop(self) -> None:
+        pass
+
+    def join(self, timeout: float) -> bool:
+        return True
+
+
+def source_clock_reset(router, raw_frame: dict) -> bool:
+    """True when a configured device's raw timestamp is SOURCE_RESET_SEC behind its newest one. Without a
+    reset the resampler would reject every frame until the source clock caught up again."""
+    resampler = router.resamplers.get(raw_frame.get("device_id"))
+    latest = resampler.latest_ns if resampler is not None else None
+    return latest is not None and to_ns(raw_frame["timestamp"]) < latest - to_ns(SOURCE_RESET_SEC)
+
+
+class PublishLog(object):
+    """Recent publishes for the local view only: anomaly_id -> (clock time, types). Bounded in time and size."""
+
+    def __init__(self) -> None:
+        self._entries: dict = {}
+
+    def record(self, payload: dict, now: float) -> None:
+        self._entries.pop(payload["anomaly_id"], None)
+        self._entries[payload["anomaly_id"]] = (now, tuple(payload["types"]), payload["confidence"])
+        self.prune(now)
+
+    def prune(self, now: float) -> None:
+        for anomaly_id in [a for a, e in self._entries.items() if now - e[0] > PUBLISH_LOG_SEC]:
+            del self._entries[anomaly_id]
+        while len(self._entries) > PUBLISH_LOG_MAX:
+            self._entries.pop(next(iter(self._entries)))
+
+    def snapshot(self) -> tuple:
+        return tuple((a, *e) for a, e in self._entries.items())
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+def default_reviewer(key_file: str | None = None):
+    """The Claude reviewer from the key file (read once, never printed); without a usable key, a reviewer
+    that fails every review locally with the reason, so detection and publishing carry on unchanged."""
+    path = key_file_path(key_file)
+    key, problem = load_api_key(path)
+    if key is None:
+        print(f"[main] AI confirmation: no usable API key at {path} ({problem}); "
+              "every event stays pending with 'API failed'")
+        return UnavailableReviewer(problem)
+    return ClaudeReviewer(key)
+
+
+def run(transport: ZenohTransport, config: dict, zones: dict, clock=time.monotonic, visualize: bool = False,
+        reviewer=None, view=None, receiver=None) -> None:
+    """Main loop on a connected transport. Everything here runs on the caller's thread; `clock` is a
+    monotonic wall clock (also used for the AI queue, retries and the view's display timers).
+
+    Skeleton frames come from `receiver` (default: a SkeletonReceiver thread on `transport`). The loop waits
+    at most MAINTENANCE_SEC for a frame, so AI results, retries, silent-device cleanup and the view advance
+    with no skeleton input. Only this thread modifies the registry. run() returns when the stream ends; on
+    any exit it stops the receiver, whose thread ends once the caller closes the transport.
 
     visualize=True opens the live 3D view in its own process; it only ever reads copies of the latest
-    state, so detection never waits for it and keeps running when its window is closed.
+    state, so detection never waits for it and keeps running when its window is closed. `view` may pass an
+    already started Visualizer instead.
+
+    `reviewer` is the AI reviewer (main() passes the Claude one). run() itself never reads the key: without
+    a reviewer every review fails locally and nothing is sent.
     """
     settings  = parse_resampler_config(config)  # Fails at startup on a missing or invalid device entry.
-    view = None
-    if visualize:
+    if visualize and view is None:
         from visualization import start_visualizer  # GUI-free import; Qt is loaded in the viewer process only.
         view = start_visualizer(transport, settings, zones, state_max_age_sec=DEVICE_STATE_MAX_AGE_SEC)
+    dispatcher = ReviewDispatcher(reviewer or UnavailableReviewer("no reviewer configured"))
     try:
-        _loop(transport, settings, zones, clock, view)
+        if receiver is None:
+            receiver = SkeletonReceiver(transport)
+        _loop(transport, settings, zones, clock, view, dispatcher, receiver)
     finally:
+        if receiver is not None:
+            receiver.stop()
+        dispatcher.close()
         if view is not None:
             view.close()
 
 
-def _loop(transport: ZenohTransport, settings, zones: dict, clock, view) -> None:
+def _process_device_frame(frame: dict, devices: dict, registry: AnomalyRegistry, dispatcher, zones: dict,
+                          settings, clock) -> list:
+    """Detectors + registry + AI submission for one normalized frame. Returns newly created event keys."""
+    device_id = frame["device_id"]
+    detectors = devices.get(device_id)
+    if detectors is not None and detectors.latest_ns is not None and to_ns(frame["timestamp"]) <= detectors.latest_ns:
+        print(f"[main] {device_id} source time went backwards: new device session, old events dropped")
+        detectors = None
+    if detectors is None:
+        registry.start_session(device_id)
+        detectors = devices[device_id] = DeviceDetectors(device_id, zones, settings.target_fps)
+    try:
+        detectors.update(frame)
+    except Exception as exc:  # Normalized frames come from our own resampler: a bug either side.
+        print(f"[main] internal error in the detectors for {device_id!r} "
+              f"at t={frame.get('timestamp')!r}: {exc!r}")
+        raise
+    detectors.forget_stale_persons()
+    # Only persons still tracked here: a detector may hold a stale person's last observation until its own
+    # next evaluation, and that must not re-create an episode for someone who has left.
+    tracked = detectors.tracked_persons()
+    observations = [o for o in detectors.active_observations() if o.person_id in tracked]
+    created = registry.sync(device_id, observations, detectors.outcomes(), tracked=tracked)
+    for key in registry.take_new_episodes():
+        # Snapshot now, on this thread; the worker never reads a live buffer.
+        registry.apply_ai_update(dispatcher.submit(key, detectors.evidence(key), clock()))
+    return created
+
+
+def _apply_ai(dispatcher, registry: AnomalyRegistry, now: float) -> None:
+    for update in dispatcher.maintain(now, registry.is_live):
+        line = registry.apply_ai_update(update)
+        if line is not None:
+            k = update.episode
+            print(f"[main] {line}: {k.anomaly_type} person {k.person_id} from {k.device_id}: {update.detail}")
+
+
+def _loop(transport: ZenohTransport, settings, zones: dict, clock, view, dispatcher, receiver) -> None:
     queue     = NormalizedFrameQueue(maxlen=settings.queue_maxlen)
     # One independent resampler per configured device. V1.2: each accepted raw frame looks up its
     # device state once (in-memory cache, non-blocking) for the person FOV filter.
@@ -131,25 +390,42 @@ def _loop(transport: ZenohTransport, settings, zones: dict, clock, view) -> None
         settings, queue,
         state_provider=lambda device_id: transport.device_state(device_id, max_age_sec=DEVICE_STATE_MAX_AGE_SEC),
     )
-    registry  = AnomalyRegistry(new_id=new_anomaly_id)
+    registry  = AnomalyRegistry(new_id=new_anomaly_id, mono=clock)
+    registry.geofence_hash = geofence_hash(zones)  # Static zones; trespassing results are bound to this hash.
     refresh   = Rate(1.0 / REFRESH_HZ)
     resolved  = Queue()                    # anomaly_ids pushed from Zenoh's thread, applied here
+    published = PublishLog()
     devices: dict[str, DeviceDetectors] = {}
     last_seen: dict[str, float] = {}       # device_id -> clock() at its last raw frame
 
     transport.on_anomaly_resolved(lambda feedback: resolved.put(feedback["anomaly_id"]))
-    # Blocks on the subscriber and keeps this process alive on its own.
-    for raw_frame in transport.subscribe_skeletons():
+    # Keeps this process alive on its own until the stream ends. get() returns None after MAINTENANCE_SEC
+    # without input, so results, retries, silent devices and the view keep being handled.
+    while True:
+        raw_frame = receiver.get(MAINTENANCE_SEC)
+        if raw_frame is STREAM_END:
+            return
         now = clock()
         # Before this frame is processed, so a device returning from silence can't revive old events.
         forget_silent_devices(last_seen, devices, registry, now)
+        if raw_frame is None:  # Idle tick: AI results, retries, timeouts and the view still advance.
+            _apply_ai(dispatcher, registry, now)
+            _finish_cycle(transport, registry, resolved, refresh, published, view, now)
+            continue
         if view is not None:
-            view.anomalies(registry)
+            view.anomalies(registry, published.snapshot())
         try:
             parse_map_frame(raw_frame)  # Wire contract check only; the resampler parses it again.
         except ValueError as exc:
             print(f"[main] dropping malformed skeleton frame: {exc}")
             continue
+        if source_clock_reset(router, raw_frame):
+            device_id = raw_frame["device_id"]
+            print(f"[main] {device_id} source time jumped back over {SOURCE_RESET_SEC:.0f}s: "
+                  "new device session, its resampler, history and anomalies start from scratch")
+            router.reset(device_id)
+            devices.pop(device_id, None)
+            registry.drop_device(device_id)
         try:
             router.push(raw_frame)
         except UnknownDeviceError as exc:
@@ -161,32 +437,32 @@ def _loop(transport: ZenohTransport, settings, zones: dict, clock, view) -> None
         last_seen[raw_frame["device_id"]] = now
 
         for frame in queue.drain():
-            device_id = frame["device_id"]
-            if device_id not in devices:
-                devices[device_id] = DeviceDetectors(device_id, zones, settings.target_fps)
-            try:
-                devices[device_id].update(frame)
-            except Exception as exc:  # Normalized frames come from our own resampler: a bug either side.
-                print(f"[main] internal error in the detectors for {device_id!r} "
-                      f"at t={frame.get('timestamp')!r}: {exc!r}")
-                raise
+            created = _process_device_frame(frame, devices, registry, dispatcher, zones, settings, clock)
             if view is not None:
                 view.frame(frame)  # Exactly what the detectors just consumed (read-only).
-            for key in registry.sync(device_id, devices[device_id].active_observations()):
+            for key in created:
                 payload = registry.payload(key)  # New event: publish now, not at the next refresh.
                 if publish(transport, payload):
+                    published.record(payload, now)
                     print(f"[main] new anomaly {payload['anomaly_id']} {payload['types']} person {key[1]} from {key[0]}")
+        _apply_ai(dispatcher, registry, now)  # Starts newly queued reviews without waiting for the next tick.
+        _finish_cycle(transport, registry, resolved, refresh, published, view, now)
 
-        while not resolved.empty():
-            anomaly_id = resolved.get_nowait()
-            if registry.resolve(anomaly_id):
-                print(f"[main] {anomaly_id} resolved by the operator, no longer publishing it")
 
-        if refresh.due(now):
-            for payload in registry.payloads():
-                publish(transport, payload)
-        if view is not None:
-            view.anomalies(registry)
+def _finish_cycle(transport, registry: AnomalyRegistry, resolved: Queue, refresh: Rate, published: PublishLog,
+                  view, now: float) -> None:
+    published.prune(now)
+    while not resolved.empty():
+        anomaly_id = resolved.get_nowait()
+        if registry.resolve(anomaly_id):
+            print(f"[main] {anomaly_id} resolved by the operator, no longer publishing it")
+
+    if refresh.due(now):
+        for payload in registry.payloads():
+            if publish(transport, payload):
+                published.record(payload, now)
+    if view is not None:
+        view.anomalies(registry, published.snapshot())
 
 
 def main() -> None:
@@ -196,21 +472,31 @@ def main() -> None:
     parser.add_argument("--geofence-config", default=DEFAULT_GEOFENCE_CONFIG)
     parser.add_argument("--visualize", action="store_true",
                         help="open the live 3D view (needs requirements-visualize.txt and a display)")
+    parser.add_argument("--claude-api-key-file", default=None,
+                        help="file holding the Claude API key (default: $CLAUDE_API_KEY_FILE, else "
+                             "../anomaly_model/claude_api_key next to this repository)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 
     config    = load_config(args.resampler_config)
     zones     = parse_restricted_zones(load_config(args.geofence_config))
     transport = ZenohTransport(router=args.zenoh_router)
+    receiver = None
 
     try:
         transport.connect()
         print(f"[main] connected to {args.zenoh_router}, {len(zones)} restricted zone(s), waiting for skeleton frames")
-        run(transport, config, zones, visualize=args.visualize)
+        receiver = SkeletonReceiver(transport)
+        run(transport, config, zones, visualize=args.visualize, reviewer=default_reviewer(args.claude_api_key_file),
+            receiver=receiver)
     except KeyboardInterrupt:
         pass
     finally:
-        transport.close()
+        transport.close()  # Ends the skeleton subscription, and with it the receiver thread.
+        if receiver is not None:
+            receiver.stop()
+            if not receiver.join(RECEIVER_JOIN_SEC):
+                print(f"[main] skeleton receiver thread still running {RECEIVER_JOIN_SEC:g}s after close (daemon)")
 
 
 if __name__ == "__main__":

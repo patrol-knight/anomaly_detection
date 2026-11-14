@@ -120,7 +120,7 @@ live validation.
 Each new rule-based anomaly type is also reviewed asynchronously by Claude (`claude-opus-5-5`). The verdict
 (pending / confirm / deny) is local only: the published JSON is unchanged, and a denied type is simply removed
 from `types`. The key is read at start-up from `--claude-api-key-file`, `$CLAUDE_API_KEY_FILE` or
-`../anomaly_model/claude_api_key`. See [docs/ai_confirmation.md](docs/ai_confirmation.md).
+`config/claude_api_key` in this repository (one key line; blank lines and `#` comments are ignored). See [docs/ai_confirmation.md](docs/ai_confirmation.md).
 
 ## Rule-based Anomaly Detection
 

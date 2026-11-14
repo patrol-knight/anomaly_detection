@@ -305,8 +305,9 @@ def default_reviewer(key_file: str | None = None):
     path = key_file_path(key_file)
     key, problem = load_api_key(path)
     if key is None:
-        print(f"[main] AI confirmation: no usable API key at {path} ({problem}); "
-              "every event stays pending with 'API failed'")
+        print(f"[main] AI confirmation disabled by a local configuration problem: {problem} ({path}). "
+              "Rule-based detection and publishing continue; no API request is sent and every event stays "
+              "pending with 'API failed'")
         return UnavailableReviewer(problem)
     return ClaudeReviewer(key)
 
@@ -473,8 +474,9 @@ def main() -> None:
     parser.add_argument("--visualize", action="store_true",
                         help="open the live 3D view (needs requirements-visualize.txt and a display)")
     parser.add_argument("--claude-api-key-file", default=None,
-                        help="file holding the Claude API key (default: $CLAUDE_API_KEY_FILE, else "
-                             "../anomaly_model/claude_api_key next to this repository)")
+                        help="file holding the Claude API key: one key line, # comments and blank lines "
+                             "ignored (default: $CLAUDE_API_KEY_FILE, else config/claude_api_key in this "
+                             "repository)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 

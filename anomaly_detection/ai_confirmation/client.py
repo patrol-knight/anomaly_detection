@@ -13,8 +13,10 @@ from . import prompt
 
 REQUEST_TIMEOUT_SEC = 20.0
 CONNECT_TIMEOUT_SEC = 5.0
+# Repository root from this file's location (anomaly_detection/ai_confirmation/client.py), independent of the
+# working directory and of where the repository is checked out.
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DEFAULT_KEY_FILE = os.path.normpath(os.path.join(REPO_ROOT, "..", "anomaly_model", "claude_api_key"))
+DEFAULT_KEY_FILE = os.path.join(REPO_ROOT, "config", "claude_api_key")
 KEY_FILE_ENV = "CLAUDE_API_KEY_FILE"
 
 RETRYABLE, FATAL, AUTH = "retryable", "fatal", "auth"
@@ -38,14 +40,36 @@ def key_file_path(cli_value: str | None = None) -> str:
 
 
 def load_api_key(path: str) -> tuple:
-    """(key or None, problem or None). Reads the file once; the key is never logged."""
+    """(key or None, problem or None). Reads the file once; the key is never logged.
+
+    Blank lines and lines starting with # (after leading whitespace) are ignored. Exactly one other line must
+    remain: the key, with no whitespace inside and printable ASCII only. Problems name the local configuration
+    issue only, never any file content.
+    """
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            key = f.read().strip()
+        with open(path, "r", encoding="utf-8-sig") as f:
+            text = f.read()
+    except FileNotFoundError:
+        return None, "key file not found"
+    except IsADirectoryError:
+        return None, "key file path is a directory"
+    except UnicodeDecodeError:
+        return None, "key file is not UTF-8 text"
     except OSError as exc:
         return None, f"key file unreadable ({exc.__class__.__name__})"
-    if not key:
+    lines = [line.strip() for line in text.splitlines()]
+    values = [line for line in lines if line and not line.startswith("#")]
+    if not values:
+        if any(lines):
+            return None, "key file has only comments: add the key on its own line"
         return None, "key file is empty"
+    if len(values) > 1:
+        return None, f"key file has {len(values)} non-comment lines; exactly one (the key) is required"
+    key = values[0]
+    if any(c.isspace() for c in key):
+        return None, "the key line contains whitespace (an inline comment or two values?); put only the key on it"
+    if not all(0x21 <= ord(c) <= 0x7E for c in key):
+        return None, "the key line contains non-ASCII or control characters"
     return key, None
 
 

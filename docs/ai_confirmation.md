@@ -128,10 +128,19 @@ pip install -r requirements.txt            # adds anthropic==2.8.0
 python3 main.py [--visualize] [--claude-api-key-file PATH]
 ```
 
-The key file is read once at start-up and stripped. It is never printed or logged. Lookup order:
-`--claude-api-key-file`, then `$CLAUDE_API_KEY_FILE`, then `../anomaly_model/claude_api_key` next to this
-repository. In Docker, mount the file and pass its path. Without a usable key, detection and publishing run
-unchanged, and every review shows `API failed: no API key`. AI review is always on; there is no switch.
+The key file is read once at start-up. It is never printed or logged. Lookup order:
+`--claude-api-key-file`, then `$CLAUDE_API_KEY_FILE`, then `config/claude_api_key` in this repository. The
+default is located from the source file's position, not the working directory, so any checkout or deployment
+reads its own `config/claude_api_key` (in Docker `./config` is mounted at `/app/config`).
+
+File format: blank lines and lines starting with `#` are ignored; exactly one remaining line is the key (no
+spaces, no inline comment). A missing file, a comments-only file, several value lines or a malformed key line
+is reported at start-up as a local configuration problem (without any file content). Detection and publishing
+then run unchanged, no API request is sent, and every review shows `API failed: no API key`. AI review is
+always on; there is no switch.
+
+`config/claude_api_key` is tracked in Git as a comments-only template. Never `git add` it after putting the
+real key in it.
 `main.run()` itself never reads the key; tests use mock reviewers.
 
 ## 7. Memory bounds

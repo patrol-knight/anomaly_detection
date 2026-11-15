@@ -13,6 +13,7 @@ others. Run from the repo root:
 """
 
 import os
+import sys
 import argparse
 import threading
 
@@ -20,6 +21,7 @@ import cv2
 import numpy as np
 
 from main import DEFAULT_GEOFENCE_CONFIG, DEFAULT_RESAMPLER_CONFIG, load_config
+from temporal import UnknownDeviceError
 from anomaly_detection import parse_restricted_zones
 from scripts import anomaly_visualizer, resampled_skeleton_visualizer, skeleton_visualizer
 from transport import keys
@@ -104,7 +106,10 @@ def main() -> None:
     parser.add_argument("--panel-height", type=int, default=480, help="Displayed height of each panel in pixels")
     args = parser.parse_args()
 
-    resampler_config = load_config(args.resampler_config)
+    try:
+        resampler_settings = resampled_skeleton_visualizer.resampler_settings(args.resampler_config, args.device_id)
+    except UnknownDeviceError as exc:
+        sys.exit(f"[pipeline-visualizer] {exc} (add it to {args.resampler_config})")
     zones = parse_restricted_zones(load_config(args.geofence_config))
     raw_panel = Panel("RAW INPUT", (skeleton_visualizer.WIDTH, skeleton_visualizer.HEIGHT))
     resampled_panel = Panel("RESAMPLED SKELETON", (skeleton_visualizer.WIDTH, skeleton_visualizer.HEIGHT))
@@ -118,7 +123,7 @@ def main() -> None:
             f"{keys.device_skeleton(args.device_id)}, anomalies from {keys.anomaly_state('*')}"
         )
         raw = skeleton_visualizer.LatestFrame(transport, args.device_id)
-        resampled = resampled_skeleton_visualizer.LatestNormalizedFrame(transport, args.device_id, resampler_config)
+        resampled = resampled_skeleton_visualizer.LatestNormalizedFrame(transport, args.device_id, resampler_settings)
         anomalies = anomaly_visualizer.VisualizerState(args.person_stale_sec)
         transport.subscribe_anomalies(anomalies.on_anomaly, anomalies.on_anomaly_delete)
         frames = transport.subscribe_skeletons(args.device_id)
@@ -135,11 +140,17 @@ def main() -> None:
 
             normalized_frame, normalized_at = resampled.get()
             normalized, normalized_status = resampled_skeleton_visualizer.frame_status(
-                normalized_frame, normalized_at, args.device_id, args.stale_sec, resampler_config["target_fps"]
+                normalized_frame, normalized_at, args.device_id, args.stale_sec, resampler_settings.target_fps
             )
+            if resampled.error is not None:  # Its thread already printed the traceback.
+                normalized_placeholder = f"Resampler stopped: {type(resampled.error).__name__}"
+            elif normalized_frame is None:
+                normalized_placeholder = "Waiting for resampled skeleton..."
+            else:
+                normalized_placeholder = None
             middle = resampled_panel.draw(
                 lambda: resampled_skeleton_visualizer.render(normalized, normalized_status),
-                "Waiting for resampled skeleton..." if normalized_frame is None else None, args.panel_height,
+                normalized_placeholder, args.panel_height,
             )
 
             snapshot = anomalies.snapshot()

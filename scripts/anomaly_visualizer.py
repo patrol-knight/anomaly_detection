@@ -6,7 +6,8 @@ scripts.skeleton_visualizer shows, before the Temporal Resampler) and to every
 anomalies/{anomaly_id}/state message, and prints each anomaly when it first
 arrives or its types change (1 Hz refreshes are not printed). A marker stays
 until the anomaly would expire on mission_manager (its degrade_sec).
-The window plots each person's latest valid map-frame position against the
+The window plots each tracked person's latest map-frame XY (the detectors' own
+map_xy: per-axis median of the finite-XYZ joints) against the
 config/geofences.yaml zones, marked inside/outside with the trespassing
 detector's own point_in_polygon. Display state only; detectors are untouched.
 Run from the repo root:
@@ -26,9 +27,9 @@ import numpy as np
 import zenoh
 
 from main import DEFAULT_GEOFENCE_CONFIG, load_config
-from anomaly_detection import parse_restricted_zones
+from anomaly_detection import map_xy, parse_restricted_zones
 from anomaly_detection.trespassing import point_in_polygon
-from temporal.frames import is_valid_person, parse_frame
+from temporal.frames import parse_map_frame
 from transport import ZenohTransport, keys
 
 
@@ -114,16 +115,21 @@ class VisualizerState(object):
     def consume_skeletons(self, frames) -> None:
         for raw_frame in frames:
             try:
-                device_id = str(raw_frame["device_id"])
-                frame = parse_frame(raw_frame)
-            except (KeyError, TypeError, ValueError) as exc:
-                print(f"[anomaly-visualizer] dropping malformed skeleton frame: {exc!r}")
+                frame = parse_map_frame(raw_frame)  # Same wire contract check as main.py.
+                device_id = raw_frame.get("device_id")
+                if not isinstance(device_id, str) or not device_id:
+                    raise ValueError(f"device_id must be a non-empty string, got {device_id!r}")
+            except ValueError as exc:
+                print(f"[anomaly-visualizer] dropping malformed skeleton frame: {exc}", flush=True)
                 continue
-            valid = [p for p in frame.persons if is_valid_person(p)]
+            # Untracked detections (person_id < 0) are never resampled or detected; a person needs
+            # enough finite joints for a map XY, exactly as the detectors decide.
+            positions = [(p.person_id, map_xy(p.joints)) for p in frame.persons if p.person_id >= 0]
+            valid = [(person_id, xy) for person_id, xy in positions if xy is not None]
             now = time.monotonic()
             with self._lock:
-                for person in valid:
-                    self._persons[(device_id, person.person_id)] = (person.position[0], person.position[1], now)
+                for person_id, (x, y) in valid:
+                    self._persons[(device_id, person_id)] = (x, y, now)
                 self._last_frame = (device_id, raw_frame.get("frame_index"), len(frame.persons), len(valid), now)
 
     def on_anomaly(self, key: str, payload: dict) -> None:

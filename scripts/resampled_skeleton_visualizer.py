@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Realtime viewer for one device's Temporal Resampler output.
 
-Raw devices/{device_id}/skeleton frames go through the real TemporalResampler;
-the latest normalized frame is drawn like scripts.skeleton_visualizer, for
-side-by-side comparison. Run from the repo root:
+Raw devices/{device_id}/skeleton frames go through the real temporal resampler,
+set up as main.py does (ResamplerRouter with this device's entry from
+config/temporal_resampler.yaml and the V1.2 device-state FOV filter); the
+latest normalized frame (map-frame joints) is drawn by scripts.skeleton_visualizer's
+render, for side-by-side comparison. Run from the repo root:
     .venv/bin/python3 -m scripts.resampled_skeleton_visualizer --device-id iot-01
 """
 
 import os
-import math
+import sys
 import time
 import argparse
 import threading
@@ -16,78 +18,62 @@ import threading
 import cv2
 import numpy as np
 
-from main import DEFAULT_RESAMPLER_CONFIG, load_config
-from scripts.skeleton_visualizer import HEIGHT, WIDTH, person_colour
-from temporal import NormalizedFrameQueue, TemporalResampler
+from main import DEFAULT_RESAMPLER_CONFIG, DEVICE_STATE_MAX_AGE_SEC, load_config
+from scripts import skeleton_visualizer
+from temporal import NormalizedFrameQueue, ResamplerConfig, ResamplerRouter, UnknownDeviceError, parse_resampler_config
+from temporal.frames import parse_map_frame
 from transport import ZenohTransport
 
 
+def resampler_settings(path: str, device_id: str) -> ResamplerConfig:
+    """Validated resampler config; like main.py, a device without its own entry is rejected."""
+    settings = parse_resampler_config(load_config(path))
+    if device_id not in settings.devices:
+        raise UnknownDeviceError(device_id)
+    return settings
+
+
 class LatestNormalizedFrame(object):
-    def __init__(self, transport: ZenohTransport, device_id: str, config: dict) -> None:
+    def __init__(self, transport: ZenohTransport, device_id: str, settings: ResamplerConfig) -> None:
         self._frames = transport.subscribe_skeletons(device_id)
-        self._queue = NormalizedFrameQueue(maxlen=config["queue_maxlen"])
-        self._resampler = TemporalResampler(device_id, config["target_fps"], self._queue)
+        self._queue = NormalizedFrameQueue(maxlen=settings.queue_maxlen)
+        # Same construction as main._loop, so the frames shown are the ones the detectors would get.
+        self._router = ResamplerRouter(
+            settings, self._queue,
+            state_provider=lambda d: transport.device_state(d, max_age_sec=DEVICE_STATE_MAX_AGE_SEC),
+        )
         self._lock = threading.Lock()
         self._frame: dict | None = None
         self._received_at = 0.0
+        self.error: BaseException | None = None  # Set if the resampler failed on a valid frame.
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self) -> None:
-        for raw_frame in self._frames:
-            try:
-                self._resampler.push(raw_frame)
-            except (KeyError, TypeError, ValueError) as exc:
-                print(f"[resampled-visualizer] dropping malformed skeleton frame: {exc!r}")
-                continue
-            frames = self._queue.drain()
-            if frames:
-                with self._lock:
-                    self._frame = frames[-1]
-                    self._received_at = time.monotonic()
+        try:
+            for raw_frame in self._frames:
+                try:
+                    parse_map_frame(raw_frame)  # Wire contract check, as in main.py.
+                except ValueError as exc:
+                    print(f"[resampled-visualizer] dropping malformed skeleton frame: {exc}", flush=True)
+                    continue
+                self._router.push(raw_frame)
+                frames = self._queue.drain()
+                if frames:
+                    with self._lock:
+                        self._frame = frames[-1]
+                        self._received_at = time.monotonic()
+        except BaseException as exc:  # Input was validated: a resampler bug. Surface it, don't hide it.
+            self.error = exc
+            raise
 
     def get(self) -> tuple[dict | None, float]:
         with self._lock:
             return self._frame, self._received_at
 
 
-def to_px(x, y) -> tuple[int, int] | None:
-    # Normalized joints may be [None, None, 0.0]; never hand those to OpenCV.
-    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (x, y)):
-        return None
-    return int(round(x)), int(round(y))
-
-
-def joint_px(joint) -> tuple[int, int] | None:
-    if not joint or len(joint) != 3 or not isinstance(joint[2], (int, float)) or joint[2] <= 0.0:
-        return None
-    return to_px(joint[0], joint[1])
-
-
 def render(frame: dict | None, status: str) -> np.ndarray:
-    canvas = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
-
-    for person in (frame or {}).get("persons", []):
-        colour = person_colour(int(person.get("person_id", 0)))
-        points = [joint_px(joint) for joint in person.get("joints") or []]
-
-        for start, end in person.get("connections") or []:
-            if 0 <= start < len(points) and 0 <= end < len(points) and points[start] and points[end]:
-                cv2.line(canvas, points[start], points[end], colour, 2, cv2.LINE_AA)
-
-        for point in points:
-            if point is not None:
-                cv2.circle(canvas, point, 4, colour, -1, cv2.LINE_AA)
-
-        bbox = person.get("bbox")
-        label = to_px(bbox[0], bbox[1]) if bbox and len(bbox) == 4 else None
-        if label is not None:
-            cv2.putText(
-                canvas, f"id {person.get('person_id')}", (label[0], max(label[1] - 6, 14)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, colour, 1, cv2.LINE_AA,
-            )
-
-    cv2.putText(canvas, status, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (160, 160, 160), 1, cv2.LINE_AA)
-    return canvas
+    # Normalized frames use the raw map-frame schema ([X, Y, Z, confidence], null XYZ when missing).
+    return skeleton_visualizer.render(frame, status)
 
 
 def frame_status(
@@ -112,17 +98,22 @@ def main() -> None:
     parser.add_argument("--stale-sec", type=float, default=1.0, help="Clear the view after this long without normalized frames")
     args = parser.parse_args()
 
-    config = load_config(args.resampler_config)
+    try:
+        settings = resampler_settings(args.resampler_config, args.device_id)
+    except UnknownDeviceError as exc:
+        sys.exit(f"[resampled-visualizer] {exc} (add it to {args.resampler_config})")
     window = f"resampled skeleton: {args.device_id}"
     transport = ZenohTransport(router=args.zenoh_router)
     try:
         transport.connect()
         print(f"[resampled-visualizer] connected to {args.zenoh_router}, watching {args.device_id}")
-        latest = LatestNormalizedFrame(transport, args.device_id, config)
+        latest = LatestNormalizedFrame(transport, args.device_id, settings)
         cv2.namedWindow(window, cv2.WINDOW_AUTOSIZE)
 
         while True:
-            frame, status = frame_status(*latest.get(), args.device_id, args.stale_sec, config["target_fps"])
+            if latest.error is not None:
+                raise RuntimeError("temporal resampler stopped") from latest.error
+            frame, status = frame_status(*latest.get(), args.device_id, args.stale_sec, settings.target_fps)
             cv2.imshow(window, render(frame, status))
             if cv2.waitKey(30) & 0xFF in (ord("q"), 27):
                 break

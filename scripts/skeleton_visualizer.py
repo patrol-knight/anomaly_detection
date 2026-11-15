@@ -13,6 +13,7 @@ import threading
 import cv2
 import numpy as np
 
+from temporal.frames import parse_map_frame
 from transport import ZenohTransport
 
 
@@ -44,6 +45,11 @@ class LatestFrame(object):
 
     def _run(self) -> None:
         for frame in self._frames:
+            try:
+                parse_map_frame(frame)  # Same wire contract check as main.py; the raw frame is drawn as is.
+            except ValueError as exc:
+                print(f"[visualizer] dropping malformed skeleton frame: {exc}", flush=True)
+                continue
             with self._lock:
                 self._frame = frame
                 self._received_at = time.monotonic()

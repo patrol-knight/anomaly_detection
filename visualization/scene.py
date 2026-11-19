@@ -26,6 +26,7 @@ CONFIRM_REASON_SEC = 5.0  # a confirm explanation is shown this long; the green 
 NOTICE_SEC = 5.0          # short notices (ignored late result, publishing stopped, ...)
 MAX_AI_ROWS = 8           # status rows in the side panel; the rest is summarised as "+N more"
 BLINK_HZ = 4.0
+LOST_HINT_SEC = 0.5       # a tracked person not observed for longer is shown as "last seen", held in place
 RING_RADIUS_M = {"lying_down": 0.55, "trespassing": 0.80, "loitering": 1.05}  # one ring per type
 TYPE_SHORT = {"lying_down": "LYING", "trespassing": "TRESPASS", "loitering": "LOITER"}
 STATUS_RGB = {"pending": (0.62, 0.64, 0.68), "confirm": (0.25, 0.90, 0.35), "deny": (1.00, 0.22, 0.22)}
@@ -49,6 +50,9 @@ class TypeView:
     stage_since: float        # monotonic
     decided_at: float | None  # monotonic
     retry_at: float | None    # monotonic
+    tracked: bool = False             # trespassing: pending/confirmed, follows the person without its rule
+    observed_at: float | None = None  # monotonic, last valid observation of the person (tracked only)
+    expires_at: float | None = None   # monotonic, end of the hold after that observation (tracked only)
 
 
 @dataclass(frozen=True)
@@ -66,13 +70,17 @@ class AnomalyView:
     y: float
     degrade_sec: float
     type_views: tuple = ()    # TypeView per rule-active or denied type, sorted by type
+    detached: bool = False    # its device session ended: frozen at x, y; never matched to a live skeleton
 
 
 def type_visible(tv: TypeView, now: float) -> bool:
-    """Marker shown? pending/confirm while the rule is active; deny only DENY_SHOW_SEC after the decision."""
+    """Marker shown? pending/confirm while the rule is active or the type is tracked (until its hold ends);
+    deny only DENY_SHOW_SEC after the decision."""
     if tv.ai_status == "deny":
         return tv.decided_at is not None and 0.0 <= now - tv.decided_at <= DENY_SHOW_SEC
-    return tv.rule_active
+    if tv.expires_at is not None and now >= tv.expires_at:
+        return False
+    return tv.rule_active or tv.tracked
 
 
 def type_rgb(tv: TypeView, now: float) -> tuple:
@@ -102,6 +110,17 @@ def stage_text(tv: TypeView, now: float) -> str:
     return tv.detail or tv.stage
 
 
+def track_text(tv: TypeView, now: float) -> str:
+    """Hint for a tracked type whose rule is no longer active: following, or held at the last position."""
+    if not tv.tracked or tv.rule_active or tv.observed_at is None:
+        return ""
+    age = max(0.0, now - tv.observed_at)
+    if age <= LOST_HINT_SEC:
+        return "following the person outside the zone"
+    left = max(0.0, (tv.expires_at or now) - now)
+    return f"last seen {age:.0f} s ago, held at that position, clears in {left:.0f} s"
+
+
 def ai_rows(anomalies, notices, now: float) -> tuple:
     """(rows, hidden): the side panel's AI status rows, newest decisions first, at most MAX_AI_ROWS.
 
@@ -127,6 +146,7 @@ def ai_rows(anomalies, notices, now: float) -> tuple:
                 hint, reason = "removed from published types", tv.explanation
             else:
                 hint, reason = stage_text(tv, now), tv.explanation if tv.stage == "insufficient" else ""
+            hint = "; ".join(h for h in (hint, track_text(tv, now)) if h)
             order = -(tv.decided_at if tv.decided_at is not None else tv.stage_since)
             rows.append((order, (a.device_id, a.person_id, tv.anomaly_type, tv.ai_status, hint, reason,
                                  STATUS_RGB.get(tv.ai_status, STATUS_RGB["pending"]))))  # text never blinks
@@ -320,8 +340,9 @@ def person_geometry(person: dict) -> tuple:
 
 
 def anomaly_index(anomalies) -> dict:
-    """(device_id, person_id) -> AnomalyView: the registry's own identity, never person_id alone."""
-    return {(a.device_id, a.person_id): a for a in anomalies}
+    """(device_id, person_id) -> AnomalyView: the registry's own identity, never person_id alone. Detached
+    views belong to an ended device session, so they are never matched to a live skeleton."""
+    return {(a.device_id, a.person_id): a for a in anomalies if not a.detached}
 
 
 # --- Stable person colours ---

@@ -24,6 +24,7 @@ from anomaly_detection.evidence import (
     EVIDENCE_SKELETON_SEC, POSITION_TYPES, geofence_hash, position_evidence, skeleton_evidence,
 )
 from anomaly_detection.position_history import PositionHistory
+from anomaly_detection.registry import TRACK_HOLD_SEC
 from temporal import NormalizedFrameQueue, RawTemporalBuffer, ResamplerRouter, UnknownDeviceError, parse_resampler_config
 from temporal.frames import NS_PER_SEC, parse_map_frame, to_ns
 
@@ -93,6 +94,7 @@ class DeviceDetectors(object):
         self.history = RawTemporalBuffer(retention_sec=HISTORY_SEC)
         self.positions = PositionHistory()
         self.latest_ns: int | None = None
+        self.latest_positions: dict[int, tuple] = {}  # person_id -> map XY in the latest frame (known only)
         self._last_seen_ns: dict[int, int] = {}
         self.lying_down = Periodic(LyingDownDetector(device_id), lying_down.EVAL_HZ)
         self.trespassing = Periodic(TrespassingDetector(device_id, zones, target_fps), trespassing.EVAL_HZ)
@@ -108,6 +110,7 @@ class DeviceDetectors(object):
         self.history.append(frame)
         self.history.prune()
         self.positions.append(frame)
+        self.latest_positions = {p.person_id: p.position for p in frame.persons if p.position is not None}
         for person in frame.persons:
             self._last_seen_ns[person.person_id] = frame.ts_ns
         lying_events = self.lying_down.run(self.history, frame.ts_ns)
@@ -169,7 +172,8 @@ def forget_silent_devices(last_seen: dict, devices: dict, registry: AnomalyRegis
         del last_seen[device_id]
         devices.pop(device_id, None)
         registry.drop_device(device_id)
-        print(f"[main] {device_id} silent for over {SILENT_DEVICE_SEC:.0f}s, dropped its detector state and anomalies")
+        print(f"[main] {device_id} silent for over {SILENT_DEVICE_SEC:.0f}s, dropped its detector state and anomalies"
+              " (tracked trespassing events stay at their last position until their hold ends)")
 
 
 STREAM_END = object()  # Frame-source result: the skeleton stream has ended (transport closed).
@@ -368,7 +372,8 @@ def _process_device_frame(frame: dict, devices: dict, registry: AnomalyRegistry,
     # next evaluation, and that must not re-create an episode for someone who has left.
     tracked = detectors.tracked_persons()
     observations = [o for o in detectors.active_observations() if o.person_id in tracked]
-    created = registry.sync(device_id, observations, detectors.outcomes(), tracked=tracked)
+    created = registry.sync(device_id, observations, detectors.outcomes(), tracked=tracked,
+                            positions=(detectors.latest_ns, detectors.latest_positions))
     for key in registry.take_new_episodes():
         # Snapshot now, on this thread; the worker never reads a live buffer.
         registry.apply_ai_update(dispatcher.submit(key, detectors.evidence(key), clock()))
@@ -457,6 +462,10 @@ def _finish_cycle(transport, registry: AnomalyRegistry, resolved: Queue, refresh
         anomaly_id = resolved.get_nowait()
         if registry.resolve(anomaly_id):
             print(f"[main] {anomaly_id} resolved by the operator, no longer publishing it")
+    # Runs on idle ticks too, so a hold ends on time even when the device sends nothing at all.
+    for key in registry.expire(now):
+        print(f"[main] {key.anomaly_type} tracking of person {key.person_id} from {key.device_id} ended: "
+              f"not observed for {TRACK_HOLD_SEC:g}s")
 
     if refresh.due(now):
         for payload in registry.payloads():

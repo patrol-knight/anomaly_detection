@@ -2,11 +2,11 @@ import itertools
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 from .common import OUTCOME_NORMAL, AnomalyEvent
-from temporal.frames import to_ns
+from temporal.frames import to_ns, to_seconds
 
 # Application policy, not transport policy. Not user-facing config.
 # Grace period (min_sec, max_sec) per type, mapped linearly over [MIN_CONFIDENCE, 1.0].
@@ -23,6 +23,13 @@ CONFIRM_WEIGHT = 0.5          # confirm: combined = rule + 0.5 * (1 - rule). Not
 NORMAL_CLEAR_SEC = 3.0        # continuous valid-normal source time that ends an episode / lifts a deny
 NORMAL_CLEAR_NS = to_ns(NORMAL_CLEAR_SEC)
 MAX_NOTICES = 8               # short-lived display notices (viewer), oldest dropped
+
+# Persistent tracking. Once triggered, a pending or confirmed episode of these types no longer needs its rule:
+# it follows the person's latest valid map XY (same device session, same stable ID) and ends TRACK_HOLD_SEC of
+# host monotonic time after the last such observation, on deny, or with its device session's tracking state.
+TRACKED_TYPES = ("trespassing",)
+TRACK_HOLD_SEC = 60.0
+MIN_DEGRADE_SEC = 0.1         # publish contract: degrade_sec > 0 (only reached in the last instant of a hold)
 
 
 def compute_degrade_sec(type_confidences: dict) -> float:
@@ -81,6 +88,24 @@ class TypeEpisode:
     ai: AIState = field(default_factory=AIState)
     normal_since_ns: int | None = None      # start of the current run of NORMAL outcomes (source time)
     geofence_hash: str | None = None        # trespassing: boundaries the evidence was judged against
+    # TRACKED_TYPES only: last valid observation of the person (any position, rule or not).
+    observed_ns: int | None = None          # its source time; only a newer frame advances it
+    observed_at: float | None = None        # host monotonic time it was processed; the hold runs from here
+
+    @property
+    def tracked(self) -> bool:
+        """Kept and followed without its rule: a triggered TRACKED_TYPES episode that is not denied."""
+        return self.key.anomaly_type in TRACKED_TYPES and self.ai.status != DENY
+
+    @property
+    def present(self) -> bool:
+        """Part of the person's event: rule-active, or tracked."""
+        return self.rule_active or self.tracked
+
+    @property
+    def expires_at(self) -> float | None:
+        """Host monotonic end of the hold of a tracked episode."""
+        return self.observed_at + TRACK_HOLD_SEC if self.tracked and self.observed_at is not None else None
 
 
 @dataclass
@@ -91,6 +116,15 @@ class ActiveAnomaly:
     detected_at: float                      # Host wall clock, set once when the event starts.
     observations: dict[str, AnomalyEvent]   # anomaly_type -> latest rule-active observation (all, incl. denied)
     resolved: bool = False                  # Operator resolved it: keep tracking, never publish again.
+
+
+@dataclass
+class DetachedTrack:
+    """A tracked episode whose device session ended (silent device, source-time reset). It stays at its last
+    observed XY under its own event id until its hold ends; nothing of a later session ever updates it."""
+
+    episode: TypeEpisode
+    entry: ActiveAnomaly                    # the person's event (id, detected_at, resolved), this type only
 
 
 class AnomalyRegistry(object):
@@ -104,12 +138,20 @@ class AnomalyRegistry(object):
     - `active[(device_id, person_id)]`: the published event (UUID), as before. Its published types are
       the rule-active types whose episode is not denied. An unresolved event whose published types become
       empty ends (publishing stops; mission_manager lets it degrade); a later publishable type gets a new
-      UUID. An operator-resolved event keeps the original rule: tracked until no type is rule-active.
+      UUID. An operator-resolved event keeps the original rule: tracked until no type is present.
+
+    Tracked types (TRACKED_TYPES, i.e. trespassing): the rule only starts the episode. While it is pending
+    or confirmed it stays present without the rule, follows the person's latest valid map XY (same device
+    session, same stable ID) and ends TRACK_HOLD_SEC of host monotonic time after the last such observation
+    (`expire()`, which needs no input). A deny ends the tracking and the existing deny handling takes over.
+    When the device session ends, a tracked episode moves to `detached`: frozen in place, still published,
+    still open to its AI result, until its hold ends.
     """
 
     def __init__(self, new_id=new_uuid4, clock=time.time, mono=time.monotonic) -> None:
         self.active: dict[tuple[str, int], ActiveAnomaly] = {}
         self.episodes: dict[tuple[str, int, str], TypeEpisode] = {}
+        self.detached: dict[EpisodeKey, DetachedTrack] = {}
         self.sessions: dict[str, str] = {}
         self.geofence_hash: str | None = None
         self.notices: deque = deque(maxlen=MAX_NOTICES)  # (monotonic, device_id, person_id, type, text)
@@ -130,26 +172,35 @@ class AnomalyRegistry(object):
         return session
 
     def drop_device(self, device_id: str) -> None:
+        """The device session ends. Tracked episodes are detached (kept until their hold ends); the rest goes."""
+        for key in [k for k in self.episodes if k[0] == device_id]:
+            episode = self.episodes.pop(key)
+            entry = self.active.get((key[0], key[1]))
+            if episode.tracked and episode.observed_at is not None and entry is not None:
+                self.detached[episode.key] = DetachedTrack(episode, ActiveAnomaly(
+                    entry.anomaly_id, entry.detected_at, {key[2]: episode.observation}, entry.resolved))
         for key in [k for k in self.active if k[0] == device_id]:
             del self.active[key]
-        for key in [k for k in self.episodes if k[0] == device_id]:
-            del self.episodes[key]
         self.sessions.pop(device_id, None)
 
     def forget_persons(self, device_id: str, person_ids) -> None:
-        """Persons the detectors no longer track (stale): their episodes and suppressions go too."""
+        """Persons the detectors no longer track (stale): their episodes and suppressions go too; tracked
+        episodes stay until their hold ends."""
         person_ids = set(person_ids)
-        for key in [k for k in self.episodes if k[0] == device_id and k[1] in person_ids]:
+        for key in [k for k, e in self.episodes.items() if k[0] == device_id and k[1] in person_ids and not e.tracked]:
             self._end_episode(key)
         self._reconcile(device_id, [])
 
     # --- detector state ---
 
-    def sync(self, device_id: str, observations, outcomes=(), tracked=None) -> list:
+    def sync(self, device_id: str, observations, outcomes=(), tracked=None, positions=None) -> list:
         """Mirror all of one device's active observations, then apply this frame's detector outcomes
         ((person_id, type, ts_ns, outcome), ...). `tracked` (optional) is the set of person IDs the device
-        still tracks; episodes of anyone else are dropped (person left). Returns newly created event keys."""
+        still tracks; episodes of anyone else are dropped (person left), except tracked-type episodes.
+        `positions` (optional) is this frame's (ts_ns, {person_id: (x, y)}) of every person with a known map
+        XY: tracked-type episodes follow it. Returns newly created event keys."""
         session = self.sessions.get(device_id) or self.start_session(device_id)
+        now = self._mono()
         rule_active = {}
         for event in observations:
             rule_active[(event.person_id, event.anomaly_type)] = event
@@ -160,16 +211,25 @@ class AnomalyRegistry(object):
             if episode is None:
                 episode = TypeEpisode(
                     EpisodeKey(session, device_id, person_id, anomaly_type, next(self._generations)),
-                    self._mono(), True, event, event.confidence,
+                    now, True, event, event.confidence,
                     geofence_hash=self.geofence_hash if anomaly_type == "trespassing" else None,
                 )
-                episode.ai.stage_since = self._mono()
+                episode.ai.stage_since = now
                 self.episodes[key] = episode
                 self._new_episodes.append(episode.key)
-            episode.rule_active, episode.observation, episode.rule_score = True, event, event.confidence
+            episode.rule_active, episode.rule_score = True, event.confidence
+            if episode.tracked:
+                self._observe(episode, to_ns(event.timestamp), event.x, event.y, now)
+            else:
+                episode.observation = event
         for key, episode in self.episodes.items():
             if key[0] == device_id and (key[1], key[2]) not in rule_active:
                 episode.rule_active = False
+        if positions is not None:
+            ts_ns, xy = positions
+            for (d, person_id, _), episode in self.episodes.items():
+                if d == device_id and episode.tracked and xy.get(person_id) is not None:
+                    self._observe(episode, ts_ns, *xy[person_id], now)
 
         for person_id, anomaly_type, ts_ns, outcome in outcomes:
             episode = self.episodes.get((device_id, person_id, anomaly_type))
@@ -180,12 +240,44 @@ class AnomalyRegistry(object):
                 continue
             if episode.normal_since_ns is None:
                 episode.normal_since_ns = ts_ns
-            elif ts_ns - episode.normal_since_ns >= NORMAL_CLEAR_NS:
+            elif ts_ns - episode.normal_since_ns >= NORMAL_CLEAR_NS and not episode.tracked:
                 self._end_episode((device_id, person_id, anomaly_type))
         if tracked is not None:
-            for key in [k for k in self.episodes if k[0] == device_id and k[1] not in tracked]:
+            for key in [k for k, e in self.episodes.items() if k[0] == device_id and k[1] not in tracked
+                        and not e.tracked]:
                 self._end_episode(key)
         return self._reconcile(device_id, {person_id for person_id, _ in rule_active})
+
+    @staticmethod
+    def _observe(episode: TypeEpisode, ts_ns: int, x: float, y: float, now: float) -> None:
+        """A valid observation of a tracked episode's person. Only a newer source frame moves it or its hold:
+        repeated old observations, refreshes and AI results never do."""
+        if episode.observed_ns is not None and ts_ns <= episode.observed_ns:
+            return
+        episode.observation = replace(episode.observation, timestamp=to_seconds(ts_ns), x=x, y=y)
+        episode.observed_ns, episode.observed_at = ts_ns, now
+
+    def expire(self, now: float | None = None) -> list:
+        """End every tracked episode whose hold is over (host monotonic, no input needed) and every detached one
+        that is no longer tracked. Returns their episode keys."""
+        now = self._mono() if now is None else now
+        expired, devices = [], set()
+        for key, episode in list(self.episodes.items()):
+            if episode.expires_at is not None and now >= episode.expires_at:
+                self._notice(episode.key, f"tracking ended: not observed for {TRACK_HOLD_SEC:g} s")
+                self._end_episode(key)
+                expired.append(episode.key)
+                devices.add(key[0])
+        for key, track in list(self.detached.items()):
+            expires_at = track.episode.expires_at
+            if expires_at is None or now >= expires_at:
+                del self.detached[key]
+                if expires_at is not None:
+                    self._notice(key, f"tracking ended: not observed for {TRACK_HOLD_SEC:g} s")
+                expired.append(key)
+        for device_id in devices:
+            self._reconcile(device_id, [])
+        return expired
 
     def take_new_episodes(self) -> list:
         """Episode keys created since the last call (the caller snapshots evidence and submits them)."""
@@ -194,7 +286,10 @@ class AnomalyRegistry(object):
 
     def episode(self, key: EpisodeKey) -> TypeEpisode | None:
         episode = self.episodes.get((key.device_id, key.person_id, key.anomaly_type))
-        return episode if episode is not None and episode.key == key else None
+        if episode is not None and episode.key == key:
+            return episode
+        track = self.detached.get(key)
+        return track.episode if track is not None else None
 
     def _end_episode(self, key: tuple) -> None:
         episode = self.episodes.pop(key)
@@ -231,7 +326,7 @@ class AnomalyRegistry(object):
     def _types(self, device_id: str, person_id: int) -> tuple:
         rule_types, publishable = {}, {}
         for (d, p, anomaly_type), episode in self.episodes.items():
-            if d == device_id and p == person_id and episode.rule_active:
+            if d == device_id and p == person_id and episode.present:
                 rule_types[anomaly_type] = episode.observation
                 if episode.ai.status != DENY:
                     publishable[anomaly_type] = episode.observation
@@ -241,7 +336,8 @@ class AnomalyRegistry(object):
 
     def resolve(self, anomaly_id: str) -> bool:
         """Suppress the event with this id. False if it isn't ours or has already ended."""
-        for entry in self.active.values():  # Small registry: a linear scan is enough.
+        entries = [*self.active.values(), *(track.entry for track in self.detached.values())]
+        for entry in entries:  # Small registry: a linear scan is enough.
             if entry.anomaly_id == anomaly_id:
                 entry.resolved = True
                 return True
@@ -282,7 +378,13 @@ class AnomalyRegistry(object):
             ai.stage, ai.detail, ai.explanation, ai.decided_at = "done", "", update.detail, update.at
             ai.stage_since, ai.retry_at = update.at, None
             if ai.status == DENY:
-                self._reconcile(update.episode.device_id, [update.episode.person_id])
+                if update.episode in self.detached:
+                    del self.detached[update.episode]  # Its session is gone: nobody left to suppress.
+                else:
+                    # A tracking episode's 3 s normal run (lifting the deny) starts at the decision.
+                    if update.episode.anomaly_type in TRACKED_TYPES:
+                        episode.normal_since_ns = None
+                    self._reconcile(update.episode.device_id, [update.episode.person_id])
             return f"AI {update.kind}"
         ai.stage, ai.stage_since = update.kind, update.at
         ai.retry_at = update.retry_at
@@ -303,20 +405,40 @@ class AnomalyRegistry(object):
         types = self.published_types(key)
         if not types:
             raise ValueError(f"{entry.anomaly_id} has no publishable type")
-        episodes = {t: self.episodes[(key[0], key[1], t)] for t in types}
-        newest = max((episodes[t].observation for t in types), key=lambda event: event.timestamp)
+        return self._payload(key[0], entry, {t: self.episodes[(key[0], key[1], t)] for t in types})
+
+    def detached_payload(self, track: DetachedTrack) -> dict:
+        return self._payload(track.episode.key.device_id, track.entry,
+                             {track.episode.key.anomaly_type: track.episode})
+
+    def _payload(self, device_id: str, entry: ActiveAnomaly, episodes: dict) -> dict:
+        newest = max((e.observation for e in episodes.values()), key=lambda event: event.timestamp)
         return {
             "anomaly_id": entry.anomaly_id,
             "detected_at": entry.detected_at,
-            "source_device_id": key[0],
-            "types": types,
+            "source_device_id": device_id,
+            "types": sorted(episodes),
             "x": newest.x,
             "y": newest.y,
             "confidence": max(combined_score(e.rule_score, e.ai.status) for e in episodes.values()),
-            "degrade_sec": compute_degrade_sec({t: e.rule_score for t, e in episodes.items()}),
+            "degrade_sec": self._degrade_sec(episodes),
         }
 
+    def _degrade_sec(self, episodes: dict) -> float:
+        """The original per-type formula, merged by max. A tracked type is capped at the time left in its hold:
+        Mission Manager keeps an event until max(receive_time + degrade_sec) over its refreshes, so the cap makes
+        it end with the local hold instead of each refresh adding a further hold (or more than the formula)."""
+        now, per_type = self._mono(), []
+        for anomaly_type, episode in episodes.items():
+            sec = compute_degrade_sec({anomaly_type: episode.rule_score})
+            if episode.expires_at is not None:
+                sec = min(sec, max(episode.expires_at - now, MIN_DEGRADE_SEC))
+            per_type.append(sec)
+        return max(per_type)
+
     def payloads(self) -> list:
-        """Payloads of every unresolved active event, for the periodic refresh."""
+        """Payloads of every unresolved active event (and unresolved detached track), for the periodic refresh."""
         return [self.payload(key) for key, entry in self.active.items()
-                if not entry.resolved and self.published_types(key)]
+                if not entry.resolved and self.published_types(key)] + [
+            self.detached_payload(track) for track in self.detached.values()
+            if not track.entry.resolved and track.episode.tracked]

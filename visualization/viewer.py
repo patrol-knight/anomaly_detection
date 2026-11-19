@@ -105,23 +105,60 @@ class PersonItems(object):
             resolved = "  (operator resolved)" if anomaly is not None and anomaly.resolved else ""
             self.label.setData(pos=anchor, text=f"{key[0]} / P{key[1]}{resolved}", color=_rgb255(colour))
 
-        angles = np.linspace(0.0, 2.0 * math.pi, 61)
-        for anomaly_type, ring in self.rings.items():
-            tv = shown.get(anomaly_type)
-            tag = self.tags[anomaly_type]
-            visible = tv is not None and ground is not None
-            ring.setVisible(visible)
-            tag.setVisible(visible)
-            if not visible:
-                continue
-            rgb = scene.type_rgb(tv, now)
-            radius = scene.RING_RADIUS_M[anomaly_type]
-            ring.setData(pos=np.column_stack([ground[0] + radius * np.cos(angles), ground[1] + radius * np.sin(angles),
-                                              np.full(len(angles), OUTLINE_Z + 0.01)]), color=(*rgb, 1.0))
-            a = math.radians(self.LABEL_ANGLE_DEG[anomaly_type])
-            tag.setData(pos=(ground[0] + (radius + 0.08) * math.cos(a), ground[1] + (radius + 0.08) * math.sin(a),
-                             LABEL_Z), text=f"{scene.TYPE_SHORT[anomaly_type]} {tv.ai_status.upper()}",
-                        color=_rgb255(rgb))
+        draw_rings(self.rings, self.tags, shown, ground, now)
+
+    def remove(self, view: gl.GLViewWidget) -> None:
+        for item in self.items:
+            view.removeItem(item)
+
+
+def draw_rings(rings: dict, tags: dict, shown: dict, ground, now: float) -> None:
+    """One ground ring and tag per shown type around `ground` (map XY), coloured by that type's AI state."""
+    angles = np.linspace(0.0, 2.0 * math.pi, 61)
+    for anomaly_type, ring in rings.items():
+        tv = shown.get(anomaly_type)
+        tag = tags[anomaly_type]
+        visible = tv is not None and ground is not None
+        ring.setVisible(visible)
+        tag.setVisible(visible)
+        if not visible:
+            continue
+        rgb = scene.type_rgb(tv, now)
+        radius = scene.RING_RADIUS_M[anomaly_type]
+        ring.setData(pos=np.column_stack([ground[0] + radius * np.cos(angles), ground[1] + radius * np.sin(angles),
+                                          np.full(len(angles), OUTLINE_Z + 0.01)]), color=(*rgb, 1.0))
+        a = math.radians(PersonItems.LABEL_ANGLE_DEG[anomaly_type])
+        tag.setData(pos=(ground[0] + (radius + 0.08) * math.cos(a), ground[1] + (radius + 0.08) * math.sin(a),
+                         LABEL_Z), text=f"{scene.TYPE_SHORT[anomaly_type]} {tv.ai_status.upper()}",
+                    color=_rgb255(rgb))
+
+
+class MarkerItems(object):
+    """Rings of a person whose skeleton is not drawn (left the view, device silent or session ended): at the
+    registry's last observed map XY, same colours, plus a small label and a cross on that point."""
+
+    def __init__(self, view: gl.GLViewWidget, font: QtGui.QFont, bold: QtGui.QFont) -> None:
+        self.rings = {t: gl.GLLinePlotItem(mode="line_strip", width=4, antialias=True) for t in scene.RING_RADIUS_M}
+        self.tags = {t: gl.GLTextItem(font=bold) for t in scene.RING_RADIUS_M}
+        self.cross = gl.GLLinePlotItem(mode="lines", width=2, antialias=True)
+        self.label = gl.GLTextItem(font=font)
+        self.items = (*self.rings.values(), *self.tags.values(), self.cross, self.label)
+        for item in self.items:
+            item.setDepthValue(10 if isinstance(item, gl.GLTextItem) else 4)
+            view.addItem(item)
+
+    def update(self, anomaly, now: float) -> None:
+        shown = {tv.anomaly_type: tv for tv in anomaly.type_views if scene.type_visible(tv, now)}
+        ground = (anomaly.x, anomaly.y)
+        draw_rings(self.rings, self.tags, shown, ground, now)
+        rgb = next((scene.type_rgb(tv, now) for tv in shown.values()), (0.7, 0.7, 0.7))
+        h, z = 0.15, OUTLINE_Z + 0.01
+        self.cross.setData(pos=np.array([[ground[0] - h, ground[1], z], [ground[0] + h, ground[1], z],
+                                         [ground[0], ground[1] - h, z], [ground[0], ground[1] + h, z]]),
+                           color=(*rgb, 1.0))
+        state = "session ended" if anomaly.detached else "not visible"
+        self.label.setData(pos=(ground[0], ground[1] + 1.15, LABEL_Z),
+                           text=f"{anomaly.device_id} / P{anomaly.person_id} last seen ({state})", color=_rgb255(rgb))
 
     def remove(self, view: gl.GLViewWidget) -> None:
         for item in self.items:
@@ -178,6 +215,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._last_publish_html = None
         self._colours = scene.ColourAllocator()
         self._persons: dict = {}                    # (device_id, person_id) -> PersonItems
+        self._markers: dict = {}                    # (detached, device_id, person_id, anomaly_id) -> MarkerItems
         self._cameras: dict = {}                    # device_id -> CameraItems
         self._user_moved = False
         self._fitted_bounds = None
@@ -419,6 +457,21 @@ class ViewerWindow(QtWidgets.QMainWindow):
             if items is None:
                 items = self._persons[key] = PersonItems(self.view, self._font, self._bold)
             items.update(key, person, self._colours.colour(key, wanted.keys()), anomalies.get(key), now)
+
+        # Shown types of anyone whose skeleton is not drawn stay at the registry's last observed XY.
+        markers = {}
+        for a in self._snapshot["anomalies"]:
+            if (not a.detached and (a.device_id, a.person_id) in wanted) or not any(
+                    scene.type_visible(tv, now) for tv in a.type_views):
+                continue
+            markers[(a.detached, a.device_id, a.person_id, a.anomaly_id)] = a
+        for key in [k for k in self._markers if k not in markers]:
+            self._markers.pop(key).remove(self.view)
+        for key, a in markers.items():
+            items = self._markers.get(key)
+            if items is None:
+                items = self._markers[key] = MarkerItems(self.view, self._font, self._bold)
+            items.update(a, now)
         return statuses, set(wanted)
 
     def _update_tables(self, statuses: dict, visible: set, now: float) -> None:
@@ -431,7 +484,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
                 anomaly_rows.append((
                     anomaly_type, a.device_id, str(a.person_id), f"{confidence:.2f}", ai.get(anomaly_type, "-"),
                     f"{max(0.0, wall - a.detected_at):.0f} s",
-                    "visible" if (a.device_id, a.person_id) in visible else "not visible",
+                    "visible" if not a.detached and (a.device_id, a.person_id) in visible else "not visible",
                     "resolved" if a.resolved else "published", f"{a.degrade_sec:.1f} s",
                     a.anomaly_id[:8],
                 ))

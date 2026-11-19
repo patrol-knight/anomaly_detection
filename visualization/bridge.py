@@ -49,25 +49,33 @@ def display_problem() -> str | None:
     return None
 
 
+def _type_view(episode, published: set):
+    from anomaly_detection.registry import combined_score
+
+    e = episode
+    return TypeView(
+        anomaly_type=e.key.anomaly_type, rule_active=e.rule_active, published=e.key.anomaly_type in published,
+        rule_score=e.rule_score, combined=combined_score(e.rule_score, e.ai.status), ai_status=e.ai.status,
+        stage=e.ai.stage, detail=e.ai.detail, explanation=e.ai.explanation, stage_since=e.ai.stage_since,
+        decided_at=e.ai.decided_at, retry_at=e.ai.retry_at, tracked=e.tracked, observed_at=e.observed_at,
+        expires_at=e.expires_at,
+    )
+
+
 def anomaly_views(registry) -> tuple:
-    """Immutable copy of every person with a published event, a rule-active type or a denied type (resolved
-    events included). Call on the registry's thread."""
+    """Immutable copy of every person with a published event, a present (rule-active or tracked) type or a
+    denied type (resolved events included), plus every detached track. Call on the registry's thread."""
     from anomaly_detection.registry import DENY, combined_score
 
     persons: dict = {key: [] for key in registry.active}
     for (device_id, person_id, _), episode in registry.episodes.items():
-        if episode.rule_active or episode.ai.status == DENY:
+        if episode.present or episode.ai.status == DENY:
             persons.setdefault((device_id, person_id), []).append(episode)
     views = []
     for key in sorted(persons, key=lambda k: (str(k[0]), k[1])):
         entry = registry.active.get(key)
         published = set(registry.published_types(key)) if entry is not None else set()
-        type_views = tuple(TypeView(
-            anomaly_type=e.key.anomaly_type, rule_active=e.rule_active, published=e.key.anomaly_type in published,
-            rule_score=e.rule_score, combined=combined_score(e.rule_score, e.ai.status), ai_status=e.ai.status,
-            stage=e.ai.stage, detail=e.ai.detail, explanation=e.ai.explanation, stage_since=e.ai.stage_since,
-            decided_at=e.ai.decided_at, retry_at=e.ai.retry_at,
-        ) for e in sorted(persons[key], key=lambda e: e.key.anomaly_type))
+        type_views = tuple(_type_view(e, published) for e in sorted(persons[key], key=lambda e: e.key.anomaly_type))
         if entry is not None and published:
             payload = registry.payload(key)
             views.append(AnomalyView(
@@ -86,6 +94,18 @@ def anomaly_views(registry) -> tuple:
             types=(), confidences=(), detected_at=entry.detected_at if entry is not None else 0.0,
             resolved=entry.resolved if entry is not None else False,
             x=newest.x if newest else 0.0, y=newest.y if newest else 0.0, degrade_sec=0.0, type_views=type_views,
+        ))
+    for track in registry.detached.values():
+        episode, entry = track.episode, track.entry
+        published = {episode.key.anomaly_type} if episode.tracked else set()
+        payload = registry.detached_payload(track) if published else None
+        views.append(AnomalyView(
+            device_id=episode.key.device_id, person_id=episode.key.person_id, anomaly_id=entry.anomaly_id,
+            types=tuple(payload["types"]) if payload else (),
+            confidences=((episode.key.anomaly_type, payload["confidence"]),) if payload else (),
+            detected_at=entry.detected_at, resolved=entry.resolved, x=episode.observation.x,
+            y=episode.observation.y, degrade_sec=payload["degrade_sec"] if payload else 0.0,
+            type_views=(_type_view(episode, published),), detached=True,
         ))
     return tuple(views)
 

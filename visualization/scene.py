@@ -21,7 +21,7 @@ ARC_STEP_DEG = 3.0        # FOV arc tessellation.
 
 
 # AI confirmation display policy (monotonic seconds since the AI decision). Not user-facing config.
-DENY_SHOW_SEC = 2.0       # a denied type is shown red (blinking) this long, then hidden; suppression continues
+DENY_SHOW_SEC = 10.0       # a denied type is shown red (blinking) this long, then hidden; suppression continues
 CONFIRM_REASON_SEC = 5.0  # a confirm explanation is shown this long; the green marker stays until the event ends
 NOTICE_SEC = 5.0          # short notices (ignored late result, publishing stopped, ...)
 MAX_AI_ROWS = 8           # status rows in the side panel; the rest is summarised as "+N more"

@@ -93,7 +93,7 @@ with the same id refreshes it, and carries every field again.
 | Field | Meaning |
 |---|---|
 | `anomaly_id` | UUID4, the same for the whole event |
-| `types` | Non-empty list of `"lying_down"`, `"loitering"`, `"trespassing"`, no duplicates. One event with several types is **one** anomaly. Each refresh sends the full current list |
+| `types` | Non-empty list of `"lying_down"`, `"loitering"`, `"trespassing"`, `"camera_unhealthy"`, no duplicates. One event with several types is **one** anomaly. Each refresh sends the full current list. `"camera_unhealthy"` is never combined with the others (see below) |
 | `x`, `y` | Map-frame position in meters, finite (never `null` / `NaN`) |
 | `frame_id` | Always `"map"` |
 | `confidence` | 0 to 1 |
@@ -112,6 +112,30 @@ expires_at = max(previous_expires_at, receive_time + degrade_sec)
 differences don't matter. Refreshes only ever extend the lifetime. There is no
 "end" message: when refreshes stop, the anomaly degrades on its own. An anomaly
 under investigation by a robot is never removed by expiry.
+
+**Camera unhealthy.** When a tower's `status.camera_health` (section 3) reports
+a problem, Anomaly Detection publishes one anomaly for that tower:
+
+| Field | Value |
+|---|---|
+| `types` | `["camera_unhealthy"]` only |
+| `x`, `y` | The tower's own position |
+| `confidence` | `1.0`: a convention, not a probability |
+| `source_device_id` | The tower |
+| `anomaly_id` | The same for the whole unhealthy episode |
+| `degrade_sec` | `1.0`, refreshed with every device state of the tower (about 2 Hz), so it clears soon after the camera recovers |
+
+- It starts when any of `occluded`, `overexposed`, `depth_degraded` is true.
+- While it lasts, the tower's other anomalies are suspended: not created,
+  refreshed or published, so they degrade on mission_manager.
+- It ends when fresh health data has `has_sufficient_samples` true and all
+  three flags false: it is no longer published and degrades. Suspended
+  anomalies that haven't expired are published again, with their original
+  `detected_at`.
+
+mission_manager draws it on the tower's own marker (the reasons come from the
+tower's `status.camera_health`), and sends the robot to look without a verdict,
+so no feedback is published for it.
 
 ### 2.2 Anomaly feedback
 
@@ -150,7 +174,11 @@ An IoT device has a fixed pose, and no battery or speed:
   "timestamp": 1793721600.125,
   "battery": null,
   "speed": null,
-  "status": {"fov_deg": 69.0, "fov_range_m": 15.0}
+  "status": {
+    "fov_deg": 69.0,
+    "fov_range_m": 15.0,
+    "camera_health": {"has_sufficient_samples": true, "occluded": false, "overexposed": false, "depth_degraded": false}
+  }
 }
 ```
 
@@ -178,6 +206,7 @@ A robot that isn't localized has `pose: null`:
 | `speed` | m/s, negative when driving backwards, `null` when unknown or on an IoT device |
 | `status.state`, `.mode`, `.reason`, `.goal_id` | Robot only. `state` is `notready`, `ready`, `navigating`, `arrived` or `failure`. The other three are `null` when empty |
 | `status.fov_deg`, `.fov_range_m` | Camera field of view, only when the device configures it |
+| `status.camera_health` | The camera health node's flags (`patrolknight_msgs/CameraHealthStatus`), copied unchanged by zenoh_bridge. Absent: not monitored. `null`: monitored, but no health message for 2 s. Object: the latest result. `has_sufficient_samples` is true when the 2 s window holds at least 8 RGB-D samples; when false, the other flags keep their last values. `occluded`: too few strong edges after smoothing. `overexposed`: near-white, low-detail pixels cover at least 25 % of the image. `depth_degraded`: at least 90 % of depth pixels invalid |
 
 Anomaly Detection requires `device_id`, `pose` and `timestamp`, and keeps any
 other fields as they are.

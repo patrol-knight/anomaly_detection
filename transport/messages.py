@@ -4,7 +4,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-AnomalyType = Literal["lying_down", "loitering", "trespassing"]
+# camera_unhealthy: a tower's camera can't be trusted (status.camera_health);
+# published at the tower's own position. The others are about people.
+AnomalyType = Literal["lying_down", "loitering", "trespassing", "camera_unhealthy"]
 
 
 # Payload on anomalies/{anomaly_id}/state -- validated before it is sent.

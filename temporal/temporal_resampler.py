@@ -53,6 +53,11 @@ class TemporalResampler:
         self._repair_stats = joint_repair.RepairStats(device_id)
 
     @property
+    def latest_ns(self) -> int | None:
+        """Newest buffered raw source timestamp, or None before the first frame."""
+        return self._buffer.latest_ns
+
+    @property
     def lookahead_ns(self) -> int:
         return 2 * self._radius_ns
 
@@ -184,10 +189,16 @@ class ResamplerRouter:
 
     def __init__(self, config: ResamplerConfig, output_queue: NormalizedFrameQueue,
                  state_provider: StateProvider | None = None) -> None:
-        self.resamplers = {
-            device_id: TemporalResampler(device_id, config.target_fps, output_queue, device_config, state_provider)
-            for device_id, device_config in config.devices.items()
-        }
+        self._config, self._queue, self._state_provider = config, output_queue, state_provider
+        self.resamplers = {device_id: self._new(device_id) for device_id in config.devices}
+
+    def _new(self, device_id: str) -> TemporalResampler:
+        return TemporalResampler(device_id, self._config.target_fps, self._queue, self._config.devices[device_id],
+                                 self._state_provider)
+
+    def reset(self, device_id: str) -> None:
+        """Fresh resampler for one configured device (e.g. after its source clock jumped backwards)."""
+        self.resamplers[device_id] = self._new(device_id)
 
     def push(self, raw_frame: dict) -> int:
         """Route one raw frame. Raises UnknownDeviceError (no buffer allocated) for an unconfigured device."""

@@ -1,0 +1,3 @@
+# Replace all contents with your Claude API key.
+# The claude_api_key file must contain only the key, without comments.
+# Never commit the real key to Git.

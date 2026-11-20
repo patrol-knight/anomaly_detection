@@ -22,7 +22,7 @@ import threading
 import time
 from multiprocessing.connection import Connection
 
-from .scene import AnomalyView, FrameEntry, STALE_SEC
+from .scene import AnomalyView, CameraFaultView, FrameEntry, STALE_SEC, TypeView
 
 SEND_HZ = 20.0
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,19 +49,79 @@ def display_problem() -> str | None:
     return None
 
 
+def _type_view(episode, published: set):
+    from anomaly_detection.registry import combined_score
+
+    e = episode
+    return TypeView(
+        anomaly_type=e.key.anomaly_type, rule_active=e.rule_active, published=e.key.anomaly_type in published,
+        rule_score=e.rule_score, combined=combined_score(e.rule_score, e.ai.status), ai_status=e.ai.status,
+        stage=e.ai.stage, detail=e.ai.detail, explanation=e.ai.explanation, stage_since=e.ai.stage_since,
+        decided_at=e.ai.decided_at, retry_at=e.ai.retry_at, tracked=e.tracked, observed_at=e.observed_at,
+        expires_at=e.expires_at,
+    )
+
+
 def anomaly_views(registry) -> tuple:
-    """Immutable copy of every registry entry, resolved ones included. Call on the registry's thread."""
+    """Immutable copy of every person with a published event, a present (rule-active or tracked) type or a
+    denied type (resolved events included), plus every detached track. Call on the registry's thread."""
+    from anomaly_detection.registry import DENY, combined_score
+
+    persons: dict = {key: [] for key in registry.active}
+    for (device_id, person_id, _), episode in registry.episodes.items():
+        if episode.present or episode.ai.status == DENY:
+            persons.setdefault((device_id, person_id), []).append(episode)
     views = []
-    for key, entry in registry.active.items():
-        payload = registry.payload(key)
+    for key in sorted(persons, key=lambda k: (str(k[0]), k[1])):
+        entry = registry.active.get(key)
+        published = set(registry.published_types(key)) if entry is not None else set()
+        type_views = tuple(_type_view(e, published) for e in sorted(persons[key], key=lambda e: e.key.anomaly_type))
+        if entry is not None and published:
+            payload = registry.payload(key)
+            views.append(AnomalyView(
+                device_id=key[0], person_id=key[1], anomaly_id=entry.anomaly_id, types=tuple(payload["types"]),
+                confidences=tuple((t, combined_score(registry.episodes[(key[0], key[1], t)].rule_score,
+                                                     registry.episodes[(key[0], key[1], t)].ai.status))
+                                  for t in payload["types"]),
+                detected_at=entry.detected_at, resolved=entry.resolved,
+                x=payload["x"], y=payload["y"], degrade_sec=payload["degrade_sec"], type_views=type_views,
+                suspended=registry.suspended(key[0]),
+            ))
+            continue
+        latest = [e.observation for e in persons[key] if e.observation is not None]
+        newest = max(latest, key=lambda o: o.timestamp) if latest else None
         views.append(AnomalyView(
-            device_id=key[0], person_id=key[1], anomaly_id=entry.anomaly_id,
-            types=tuple(payload["types"]),
-            confidences=tuple((t, entry.observations[t].confidence) for t in payload["types"]),
-            detected_at=entry.detected_at, resolved=entry.resolved,
-            x=payload["x"], y=payload["y"], degrade_sec=payload["degrade_sec"],
+            device_id=key[0], person_id=key[1], anomaly_id=entry.anomaly_id if entry is not None else "",
+            types=(), confidences=(), detected_at=entry.detected_at if entry is not None else 0.0,
+            resolved=entry.resolved if entry is not None else False,
+            x=newest.x if newest else 0.0, y=newest.y if newest else 0.0, degrade_sec=0.0, type_views=type_views,
+            suspended=registry.suspended(key[0]),
+        ))
+    for track in registry.detached.values():
+        episode, entry = track.episode, track.entry
+        published = {episode.key.anomaly_type} if episode.tracked else set()
+        payload = registry.detached_payload(track) if published else None
+        views.append(AnomalyView(
+            device_id=episode.key.device_id, person_id=episode.key.person_id, anomaly_id=entry.anomaly_id,
+            types=tuple(payload["types"]) if payload else (),
+            confidences=((episode.key.anomaly_type, payload["confidence"]),) if payload else (),
+            detected_at=entry.detected_at, resolved=entry.resolved, x=episode.observation.x,
+            y=episode.observation.y, degrade_sec=payload["degrade_sec"] if payload else 0.0,
+            type_views=(_type_view(episode, published),), detached=True,
+            suspended=registry.suspended(episode.key.device_id),
         ))
     return tuple(views)
+
+
+def camera_views(registry) -> tuple:
+    """Immutable copy of every current camera fault (resolved ones included), from the registry itself, so
+    what AD does not publish is still drawn. Call on the registry's thread."""
+    return tuple(
+        CameraFaultView(device_id=f.device_id, anomaly_id=f.anomaly_id, reasons=tuple(f.reasons),
+                        x=f.xy[0] if f.xy else None, y=f.xy[1] if f.xy else None, resolved=f.resolved,
+                        detected_at=f.detected_at)
+        for f in sorted(registry.cameras.values(), key=lambda f: f.device_id)
+    )
 
 
 class LatestState(object):
@@ -72,6 +132,9 @@ class LatestState(object):
         self._clock = clock
         self._frames: dict = {}       # device_id -> FrameEntry
         self._anomalies: tuple = ()
+        self._published: tuple = ()   # recent publishes: (anomaly_id, at, types, confidence)
+        self._notices: tuple = ()     # registry notices: (at, device_id, person_id, type, text)
+        self._cameras: tuple = ()     # CameraFaultView per device with a camera fault
         self._seq = 0
 
     def post_frame(self, frame: dict) -> None:
@@ -81,13 +144,21 @@ class LatestState(object):
             self._seq += 1
             self._frames[frame["device_id"]] = FrameEntry(frame, now, self._seq)
 
-    def post_anomalies(self, views: tuple) -> None:
+    def post_anomalies(self, views: tuple, published: tuple = (), notices: tuple = (), cameras: tuple = ()) -> None:
         with self._lock:
-            self._anomalies = views
+            self._anomalies, self._published, self._notices, self._cameras = views, published, notices, cameras
 
     def snapshot(self) -> tuple:
         with self._lock:
             return dict(self._frames), self._anomalies
+
+    def snapshot_ai(self) -> tuple:
+        with self._lock:
+            return self._published, self._notices
+
+    def snapshot_cameras(self) -> tuple:
+        with self._lock:
+            return self._cameras
 
 
 class Visualizer(object):
@@ -109,8 +180,10 @@ class Visualizer(object):
     def frame(self, normalized_frame: dict) -> None:
         self.state.post_frame(normalized_frame)
 
-    def anomalies(self, registry) -> None:
-        self.state.post_anomalies(anomaly_views(registry))
+    def anomalies(self, registry, published: tuple = ()) -> None:
+        """`published` is main's recent-publish list (anomaly_id, at, types, confidence)."""
+        self.state.post_anomalies(anomaly_views(registry), tuple(published), tuple(registry.notices),
+                                  camera_views(registry))
 
     def close(self) -> None:
         self._stop.set()
@@ -163,8 +236,10 @@ class Visualizer(object):
             while not self._stop.is_set():
                 started = time.monotonic()
                 frames, anomalies = self.state.snapshot()
+                published, notices = self.state.snapshot_ai()
                 self._conn.send(("snapshot", {
                     "frames": frames, "anomalies": anomalies, "states": self._device_states(),
+                    "published": published, "notices": notices, "camera_faults": self.state.snapshot_cameras(),
                 }))
                 reply = self._receive()  # Wait for the ack: at most one snapshot in flight.
                 if reply is None:

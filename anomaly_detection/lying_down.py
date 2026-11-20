@@ -2,7 +2,10 @@ import math
 
 from temporal.frames import to_ns
 
-from .common import AnomalyEvent, apply_decision, current_position, forget_stale, joint_finite, make_event, tracks_by_person
+from .common import (
+    OUTCOME_UNKNOWN, AnomalyEvent, apply_decision, current_position, forget_stale, joint_finite, make_event,
+    tracks_by_person, window_outcome,
+)
 
 # Algorithm hyperparameters. Not user-facing config.
 EVAL_HZ = 5.0
@@ -72,6 +75,8 @@ class LyingDownDetector(object):
         self.active: dict[int, AnomalyEvent] = {}  # person_id -> latest active observation
         self._first_seen_ns: dict[int, int] = {}
         self._last_seen_ns: dict[int, int] = {}
+        # person_id -> (ts_ns, OUTCOME_*) of its latest evaluation; read-only for AI confirmation.
+        self.last_outcome: dict[int, tuple] = {}
 
     def detect(self, history, now_ns: int) -> list:
         """Evaluate the last WINDOW_SEC of the shared history (read-only) at source time now_ns."""
@@ -79,11 +84,16 @@ class LyingDownDetector(object):
         for person_id, track in tracks_by_person(history.snapshot(now_ns - WINDOW_NS, now_ns)).items():
             self._last_seen_ns[person_id] = track[-1][0]
             if now_ns - self._first_seen_ns.setdefault(person_id, track[0][0]) < WINDOW_NS:
+                self.last_outcome[person_id] = (now_ns, OUTCOME_UNKNOWN)
                 continue  # Not confirmed until a full WINDOW_SEC of history exists.
             votes = [is_lying(person) for _, person in track]
             if all(v is None for v in votes):
+                self.last_outcome[person_id] = (now_ns, OUTCOME_UNKNOWN)
                 continue  # No frame with the required joints: keep the current state.
             ratio = sum(v is True for v in votes) / len(votes)  # Missing-joint frames stay in the denominator.
+            valid = sum(v is not None for v in votes)
+            self.last_outcome[person_id] = (now_ns, window_outcome(
+                ratio >= RATIO_THRESHOLD, valid, len(votes), track[-1][0] == now_ns))
             event = apply_decision(
                 self.active, person_id, ratio >= RATIO_THRESHOLD,
                 lambda: self._event(person_id, track, now_ns, ratio),
@@ -94,6 +104,7 @@ class LyingDownDetector(object):
         for person_id in forget_stale(self._last_seen_ns, now_ns):
             self.active.pop(person_id, None)
             self._first_seen_ns.pop(person_id, None)
+            self.last_outcome.pop(person_id, None)
         return events
 
     def _event(self, person_id: int, track: list, now_ns: int, ratio: float) -> AnomalyEvent | None:

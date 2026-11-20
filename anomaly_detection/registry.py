@@ -5,6 +5,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
+from . import camera_health
 from .common import OUTCOME_NORMAL, AnomalyEvent
 from temporal.frames import to_ns, to_seconds
 
@@ -127,6 +128,21 @@ class DetachedTrack:
     entry: ActiveAnomaly                    # the person's event (id, detected_at, resolved), this type only
 
 
+@dataclass
+class CameraFault:
+    """One continuous camera fault of one device: a device-level event with its own id and no person. It starts
+    with the first valid unhealthy measurement and ends only with a valid healthy one (or the device going
+    offline). Changing reasons, skipped states and operator resolution all keep the same id."""
+
+    device_id: str
+    anomaly_id: str
+    detected_at: float                      # host wall clock, set once
+    started_at: float                       # host monotonic (display only)
+    reasons: tuple                          # current valid fault flags, camera_health.FLAGS order (local only)
+    xy: tuple | None                        # the tower's latest map XY (None until it reports a pose)
+    resolved: bool = False                  # operator resolved: no longer published, still a fault locally
+
+
 class AnomalyRegistry(object):
     """Process-wide anomaly state. Not thread-safe; use it from the main loop only.
 
@@ -146,6 +162,11 @@ class AnomalyRegistry(object):
     (`expire()`, which needs no input). A deny ends the tracking and the existing deny handling takes over.
     When the device session ends, a tracked episode moves to `detached`: frozen in place, still published,
     still open to its AI result, until its hold ends.
+
+    Camera health (`cameras[device_id]`): one CameraFault per device while its edge monitor reports a fault. It
+    is independent of the person layers above (no episode, no AI review) and of device sessions: skeleton
+    silence never ends it. While a device has a fault, every human event with that source device is
+    *suspended*: kept and updated here as usual, but the caller must not publish it (`suspended()`).
     """
 
     def __init__(self, new_id=new_uuid4, clock=time.time, mono=time.monotonic) -> None:
@@ -155,6 +176,7 @@ class AnomalyRegistry(object):
         self.sessions: dict[str, str] = {}
         self.geofence_hash: str | None = None
         self.notices: deque = deque(maxlen=MAX_NOTICES)  # (monotonic, device_id, person_id, type, text)
+        self.cameras: dict[str, CameraFault] = {}
         self._new_id = new_id
         self._clock = clock
         self._mono = mono
@@ -332,10 +354,65 @@ class AnomalyRegistry(object):
                     publishable[anomaly_type] = episode.observation
         return rule_types, publishable
 
+    # --- camera health (device level) ---
+
+    def camera_health(self, device_id: str, reasons: tuple, xy: tuple | None = None) -> str | None:
+        """Apply one *valid* measurement of a device's camera (skipped states never reach here). `reasons` are
+        the true fault flags, () when healthy; `xy` the tower's map XY if this state has a pose.
+        Returns "created", "changed" (reasons), "recovered", or None when nothing changed that matters."""
+        fault = self.cameras.get(device_id)
+        if not reasons:
+            if fault is None:
+                return None
+            del self.cameras[device_id]  # Explicit recovery: the suspension of its human events ends too.
+            return "recovered"
+        if fault is None:
+            self.cameras[device_id] = CameraFault(device_id, self._new_id(), self._clock(), self._mono(),
+                                                  tuple(reasons), xy)
+            return "created"
+        if xy is not None:
+            fault.xy = xy
+        if tuple(reasons) == fault.reasons:
+            return None
+        fault.reasons = tuple(reasons)  # Same id and detected_at; resolved stays resolved.
+        return "changed"
+
+    def camera_offline(self, device_id: str) -> CameraFault | None:
+        """The device itself stopped reporting state: its fault ends with it (a later fault gets a new id)."""
+        return self.cameras.pop(device_id, None)
+
+    def suspended(self, device_id: str) -> bool:
+        """Whether human events from this source device must not be published (camera fault, resolved or not)."""
+        return device_id in self.cameras
+
+    @staticmethod
+    def camera_payload(fault: CameraFault) -> dict | None:
+        """Keyword arguments for ZenohTransport.publish_anomaly(); None while the tower has no known pose."""
+        if fault.xy is None:
+            return None
+        return {
+            "anomaly_id": fault.anomaly_id,
+            "detected_at": fault.detected_at,
+            "source_device_id": fault.device_id,
+            "types": [camera_health.CAMERA_UNHEALTHY],
+            "x": fault.xy[0],
+            "y": fault.xy[1],
+            "confidence": camera_health.CONFIDENCE,
+            "degrade_sec": camera_health.DEGRADE_SEC,
+        }
+
+    def camera_payloads(self) -> list:
+        """Payloads of every unresolved camera fault with a known tower position."""
+        return [p for p in (self.camera_payload(f) for f in self.cameras.values() if not f.resolved) if p]
+
     # --- operator ---
 
     def resolve(self, anomaly_id: str) -> bool:
         """Suppress the event with this id. False if it isn't ours or has already ended."""
+        for fault in self.cameras.values():
+            if fault.anomaly_id == anomaly_id:
+                fault.resolved = True  # Not published again; the fault and the suspension last until recovery.
+                return True
         entries = [*self.active.values(), *(track.entry for track in self.detached.values())]
         for entry in entries:  # Small registry: a linear scan is enough.
             if entry.anomaly_id == anomaly_id:
@@ -437,7 +514,8 @@ class AnomalyRegistry(object):
         return max(per_type)
 
     def payloads(self) -> list:
-        """Payloads of every unresolved active event (and unresolved detached track), for the periodic refresh."""
+        """Payloads of every unresolved active event (and unresolved detached track), for the periodic refresh.
+        Suspended source devices are included: the caller filters what it sends (`suspended()`)."""
         return [self.payload(key) for key, entry in self.active.items()
                 if not entry.resolved and self.published_types(key)] + [
             self.detached_payload(track) for track in self.detached.values()

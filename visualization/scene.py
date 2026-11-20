@@ -31,6 +31,11 @@ RING_RADIUS_M = {"lying_down": 0.55, "trespassing": 0.80, "loitering": 1.05}  # 
 TYPE_SHORT = {"lying_down": "LYING", "trespassing": "TRESPASS", "loitering": "LOITER"}
 STATUS_RGB = {"pending": (0.62, 0.64, 0.68), "confirm": (0.25, 0.90, 0.35), "deny": (1.00, 0.22, 0.22)}
 
+# Camera health display policy. Not user-facing config.
+CAMERA_RING_RADIUS_M = 1.6        # around the tower's base; larger than every person ring
+CAMERA_RING_RGB = (0.25, 0.90, 0.35)
+CAMERA_TITLE = "Camera Unhealthy"
+
 
 # --- What the main loop hands over (picklable, immutable) ---
 
@@ -71,6 +76,37 @@ class AnomalyView:
     degrade_sec: float
     type_views: tuple = ()    # TypeView per rule-active or denied type, sorted by type
     detached: bool = False    # its device session ended: frozen at x, y; never matched to a live skeleton
+    suspended: bool = False   # its device's camera is unhealthy: kept and drawn here, not published by AD
+
+
+@dataclass(frozen=True)
+class CameraFaultView:
+    """One device's current camera fault (registry copy). Drawn at the tower's map XY while the fault lasts."""
+
+    device_id: str
+    anomaly_id: str
+    reasons: tuple            # fault flags, camera_health.FLAGS order
+    x: float | None           # tower map XY; None until the device reported a pose
+    y: float | None
+    resolved: bool            # operator resolved: no longer published, still drawn until the camera recovers
+    detected_at: float        # host wall clock
+
+
+def camera_fault_lines(fault: CameraFaultView) -> tuple:
+    """(title, reasons) label lines next to the ring, e.g. ('Camera Unhealthy', 'Occluded · Depth degraded')."""
+    from anomaly_detection.camera_health import reason_text
+
+    title = CAMERA_TITLE + ("  (Resolved)" if fault.resolved else "")
+    return title, reason_text(fault.reasons)
+
+
+def camera_ring(fault: CameraFaultView, z: float, points: int = 97) -> np.ndarray | None:
+    """Closed ring (N, 3) on the ground around the tower, or None without a position."""
+    if fault.x is None or fault.y is None:
+        return None
+    angles = np.linspace(0.0, 2.0 * math.pi, points)
+    return np.column_stack([fault.x + CAMERA_RING_RADIUS_M * np.cos(angles),
+                            fault.y + CAMERA_RING_RADIUS_M * np.sin(angles), np.full(points, z)])
 
 
 def type_visible(tv: TypeView, now: float) -> bool:

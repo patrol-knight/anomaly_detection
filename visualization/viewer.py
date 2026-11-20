@@ -14,6 +14,7 @@ import pyqtgraph.opengl as gl
 from OpenGL import GL
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
+from anomaly_detection.camera_health import CAMERA_UNHEALTHY, CONFIDENCE as CAMERA_CONFIDENCE, DEGRADE_SEC as CAMERA_DEGRADE_SEC
 from . import scene
 
 TICK_MS = 50                  # Render tick (20 Hz). Snapshots arriving faster are simply replaced.
@@ -165,6 +166,36 @@ class MarkerItems(object):
             view.removeItem(item)
 
 
+class CameraFaultItems(object):
+    """A device's camera fault: a green ring on the ground around the tower's base and one label line with the
+    title and every current reason. Drawn from the registry copy (whether or not AD publishes the event)."""
+
+    def __init__(self, view: gl.GLViewWidget, title_font: QtGui.QFont) -> None:
+        self.ring = gl.GLLinePlotItem(mode="line_strip", width=6, antialias=True)
+        self.label = gl.GLTextItem(font=title_font)
+        self.items = (self.ring, self.label)
+        for depth, item in zip((4, 11), self.items):
+            item.setDepthValue(depth)
+            view.addItem(item)
+
+    def update(self, fault: scene.CameraFaultView) -> None:
+        ring = scene.camera_ring(fault, OUTLINE_Z + 0.02)
+        for item in self.items:
+            item.setVisible(ring is not None)
+        if ring is None:
+            return
+        rgb = _rgb255(scene.CAMERA_RING_RGB)
+        self.ring.setData(pos=ring, color=(*scene.CAMERA_RING_RGB, 1.0))
+        # One line (no stacking that depends on the zoom), above the tower's camera icon and its own label: never
+        # on the ground where people are drawn.
+        self.label.setData(pos=(fault.x, fault.y, scene.CAMERA_ICON_Z_M + 1.6),
+                           text=" — ".join(scene.camera_fault_lines(fault)), color=rgb)
+
+    def remove(self, view: gl.GLViewWidget) -> None:
+        for item in self.items:
+            view.removeItem(item)
+
+
 class CameraItems(object):
     """GL items of one camera: icon at CAMERA_ICON_Z_M, mast, label, FOV fill and outline on the ground."""
 
@@ -210,13 +241,15 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._zones = init["zones"]
         self._stale_sec = init["stale_sec"]
         self._state_max_age_sec = init["state_max_age_sec"]
-        self._snapshot = {"frames": {}, "anomalies": (), "states": {}, "published": (), "notices": ()}
+        self._snapshot = {"frames": {}, "anomalies": (), "states": {}, "published": (), "notices": (),
+                          "camera_faults": ()}
         self._last_ai_html = None
         self._last_publish_html = None
         self._colours = scene.ColourAllocator()
         self._persons: dict = {}                    # (device_id, person_id) -> PersonItems
         self._markers: dict = {}                    # (detached, device_id, person_id, anomaly_id) -> MarkerItems
         self._cameras: dict = {}                    # device_id -> CameraItems
+        self._camera_faults: dict = {}              # device_id -> CameraFaultItems
         self._user_moved = False
         self._fitted_bounds = None
         self._grid_bounds = None
@@ -228,6 +261,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self.resize(1600, 920)
         self._font = QtGui.QFont("DejaVu Sans", 10)
         self._bold = QtGui.QFont("DejaVu Sans", 11, QtGui.QFont.Weight.Bold)
+        self._fault_font = QtGui.QFont("DejaVu Sans", 13, QtGui.QFont.Weight.Bold)
 
         self.view = SceneView()
         self.view.setBackgroundColor((18, 20, 26))
@@ -405,6 +439,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         if self._user_moved and not scene.contains(self._fitted_bounds, bounds):
             problems.append("Scene has grown since the view was fitted: press F to fit it.")
         statuses, visible = self._update_persons(now)
+        problems += self._update_camera_faults()
         self._update_tables(statuses, visible, now)
         self._update_ai_panels(now)
         problems += [f"{d}: skeletons cleared, {s}." for d, (s, stale) in statuses.items() if stale]
@@ -437,6 +472,22 @@ class ViewerWindow(QtWidgets.QMainWindow):
                 problems.append(f"{device_id}: device state older than {self._state_max_age_sec:g} s, so the FOV "
                                 "filter is currently skipped for it (fail-open); FOV drawn faded.")
             self._camera_status[device_id] = text
+        return problems
+
+    def _update_camera_faults(self) -> list:
+        faults = {f.device_id: f for f in self._snapshot.get("camera_faults", ())}
+        for device_id in [d for d in self._camera_faults if d not in faults]:
+            self._camera_faults.pop(device_id).remove(self.view)
+        problems = []
+        for device_id, fault in faults.items():
+            items = self._camera_faults.get(device_id)
+            if items is None:
+                items = self._camera_faults[device_id] = CameraFaultItems(self.view, self._fault_font)
+            items.update(fault)
+            where = "" if fault.x is not None else " (no pose: ring not drawn)"
+            problems.append(f"{device_id}: Camera Unhealthy ({' · '.join(scene.camera_fault_lines(fault)[1:])})"
+                            f"{' - resolved by the operator' if fault.resolved else ''}{where}; AD is not "
+                            "publishing this device's human anomalies.")
         return problems
 
     def _update_persons(self, now: float) -> tuple:
@@ -485,9 +536,15 @@ class ViewerWindow(QtWidgets.QMainWindow):
                     anomaly_type, a.device_id, str(a.person_id), f"{confidence:.2f}", ai.get(anomaly_type, "-"),
                     f"{max(0.0, wall - a.detected_at):.0f} s",
                     "visible" if not a.detached and (a.device_id, a.person_id) in visible else "not visible",
-                    "resolved" if a.resolved else "published", f"{a.degrade_sec:.1f} s",
-                    a.anomaly_id[:8],
+                    "resolved" if a.resolved else ("suspended" if a.suspended else "published"),
+                    f"{a.degrade_sec:.1f} s", a.anomaly_id[:8],
                 ))
+        for f in self._snapshot.get("camera_faults", ()):
+            anomaly_rows.append((
+                CAMERA_UNHEALTHY, f.device_id, "-", f"{CAMERA_CONFIDENCE:.2f}", "bypassed",
+                f"{max(0.0, wall - f.detected_at):.0f} s", "-", "resolved" if f.resolved else "published",
+                f"{CAMERA_DEGRADE_SEC:.1f} s", f.anomaly_id[:8],
+            ))
         tables = (device_rows, anomaly_rows)
         if tables == self._last_tables:
             return
@@ -495,8 +552,10 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._fill(self.devices_table, device_rows)
         self._fill(self.anomaly_table, anomaly_rows, highlight=True)
         count = sum(1 for a in self._snapshot["anomalies"] if a.types)
+        faults = len(self._snapshot.get("camera_faults", ()))
         self.anomaly_title.setText(f"<b>Published anomalies</b> (registry): {count} person(s), "
-                                   f"{len(anomaly_rows)} type(s)")
+                                   f"{len(anomaly_rows) - faults} type(s)"
+                                   + (f", {faults} camera fault(s)" if faults else ""))
 
     def _update_ai_panels(self, now: float) -> None:
         rows, hidden = scene.ai_rows(self._snapshot["anomalies"], self._snapshot.get("notices", ()), now)

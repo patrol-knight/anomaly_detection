@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import math
 import os
 import time
 import logging
@@ -15,7 +16,7 @@ from anomaly_detection import (
     AnomalyRegistry, LoiteringDetector, LyingDownDetector, TrespassingDetector, parse_normalized_frame,
     parse_restricted_zones,
 )
-from anomaly_detection import loitering, lying_down, trespassing
+from anomaly_detection import camera_health, loitering, lying_down, trespassing
 from anomaly_detection.ai_confirmation import (
     ClaudeReviewer, ReviewDispatcher, UnavailableReviewer, key_file_path, load_api_key,
 )
@@ -45,6 +46,8 @@ FRAME_QUEUE_MAX = 64            # Receiver -> main loop hand-off; when full the 
 DROP_LOG_SEC = 30.0             # Wall clock: at most one "frames dropped" line per this period.
 RECEIVER_JOIN_SEC = 2.0         # Shutdown: wait this long for the receiver thread once the transport is closed.
 SOURCE_RESET_SEC = 5.0          # A raw frame this far behind its device's newest source time = clock reset.
+CAMERA_REFRESH_HZ = camera_health.REFRESH_HZ  # Wall clock: re-publish every unresolved camera fault (4 Hz).
+DEVICE_OFFLINE_SEC = SILENT_DEVICE_SEC  # Wall clock without any device state: the device itself is offline.
 PUBLISH_LOG_SEC = 10.0          # How long the view lists a recent publish.
 PUBLISH_LOG_MAX = 32
 
@@ -66,6 +69,26 @@ class Rate(object):
             return False
         self.next = now + self.period
         return True
+
+
+class Cadence(object):
+    """Like Rate, but on a fixed schedule: late ticks do not push later ones back, so a period of 0.25 s over
+    irregular loop ticks still averages 4 per second. After a gap longer than one period it restarts from `now`."""
+
+    def __init__(self, period: float) -> None:
+        self.period = period
+        self.next: float | None = None
+
+    def due(self, now: float) -> bool:
+        if self.next is not None and now < self.next:
+            return False
+        late = self.next is None or now - self.next >= self.period
+        self.next = now + self.period if late else self.next + self.period
+        return True
+
+    def wait(self, now: float, longest: float) -> float:
+        """Seconds until the next due time, at most `longest`."""
+        return longest if self.next is None else min(longest, max(0.0, self.next - now))
 
 
 class Periodic(object):
@@ -157,13 +180,83 @@ class DeviceDetectors(object):
         ]
 
 
-def publish(transport: ZenohTransport, payload: dict) -> bool:
+def publish(transport: ZenohTransport, payload: dict, rejected: set | None = None) -> bool:
+    """`rejected` (optional): anomaly_ids whose rejection was already logged; each is logged once."""
     try:
         transport.publish_anomaly(**payload)
         return True
     except ValueError as exc:  # Contract violation: skip this anomaly, keep the others running.
-        print(f"[main] not publishing {payload['anomaly_id']}: {exc}")
+        if rejected is None or payload["anomaly_id"] not in rejected:
+            if rejected is not None:
+                rejected.add(payload["anomaly_id"])
+            print(f"[main] not publishing {payload['anomaly_id']}: {exc}")
         return False
+
+
+class CameraHealthInput(object):
+    """`devices/{id}/state` -> the registry's camera faults. The transport's callback only queues each state
+    (Zenoh's thread) and wakes the main loop; every state is evaluated on the main thread in arrival order.
+
+    Independent of skeleton frames: works with no person, before any skeleton frame and after the skeleton
+    stream stops. A device whose states stop for DEVICE_OFFLINE_SEC is offline and its fault ends with it.
+    """
+
+    def __init__(self, transport, wake=None) -> None:
+        self._states: Queue = Queue()
+        self._wake = wake
+        self.last_state_at: dict[str, float] = {}   # device_id -> clock() of its latest state (any content)
+        self._last_xy: dict[str, tuple] = {}        # device_id -> latest valid pose XY
+        self._malformed_logged: set = set()
+        self.refresh = Cadence(1.0 / CAMERA_REFRESH_HZ)
+        self.last_sent: dict[str, float] = {}       # anomaly_id -> clock() of its latest publish attempt
+        transport.on_device_state(self._on_state)
+
+    def _on_state(self, state: dict) -> None:  # Zenoh's thread: keep it short.
+        self._states.put(state)
+        if self._wake is not None:
+            self._wake()
+
+    def process(self, registry: AnomalyRegistry, now: float) -> list:
+        """Apply every queued state, then end the faults of offline devices. Returns [(change, device_id)],
+        change in created / changed / recovered / offline."""
+        changes = []
+        while not self._states.empty():
+            state = self._states.get_nowait()
+            device_id = state["device_id"]
+            self.last_state_at[device_id] = now  # Any state shows the device is online, even a skipped one.
+            xy = camera_health.tower_xy(state)
+            if xy is not None:
+                self._last_xy[device_id] = xy
+            try:
+                reasons = camera_health.evaluate(state)
+            except ValueError as exc:
+                if device_id not in self._malformed_logged:
+                    self._malformed_logged.add(device_id)
+                    print(f"[main] {device_id}: skipping malformed camera health ({exc}); logged once per device")
+                continue
+            if reasons is None:
+                continue  # No usable measurement: the last valid judgment stands.
+            change = registry.camera_health(device_id, reasons, self._last_xy.get(device_id))
+            if change is not None:
+                changes.append((change, device_id))
+        for device_id in [d for d in registry.cameras if now - self.last_state_at.get(d, now) > DEVICE_OFFLINE_SEC]:
+            registry.camera_offline(device_id)
+            changes.append(("offline", device_id))
+        current = {f.anomaly_id for f in registry.cameras.values()}
+        self.last_sent = {i: t for i, t in self.last_sent.items() if i in current}
+        return changes
+
+    def refresh_payloads(self, registry: AnomalyRegistry, now: float) -> list:
+        """At the 4 Hz cadence: every unresolved camera fault, except one just sent on creation (less than half a
+        period ago), so a fault created right before a refresh slot is not sent twice."""
+        if not self.refresh.due(now):
+            return []
+        return [p for p in registry.camera_payloads()
+                if now - self.last_sent.get(p["anomaly_id"], -math.inf) >= self.refresh.period / 2.0]
+
+    def wait(self, registry: AnomalyRegistry, now: float, longest: float) -> float:
+        """How long the main loop may block: until the next 4 Hz camera refresh while one is being published."""
+        return self.refresh.wait(now, longest) if registry.camera_payloads() else longest
 
 
 def forget_silent_devices(last_seen: dict, devices: dict, registry: AnomalyRegistry, now: float) -> None:
@@ -198,6 +291,7 @@ class SkeletonReceiver(object):
         self._ready = threading.Condition()
         self._stop = threading.Event()
         self._ended = False
+        self._woken = False
         self._error: BaseException | None = None
         self.dropped = 0
         self._dropped_logged = 0
@@ -226,7 +320,8 @@ class SkeletonReceiver(object):
         """The oldest queued frame; None if none arrived within `timeout`; STREAM_END once the stream ended
         and the queue is drained. Re-raises an error from the stream. Main thread only."""
         with self._ready:
-            self._ready.wait_for(lambda: self._items or self._ended, timeout=timeout)
+            self._ready.wait_for(lambda: self._items or self._ended or self._woken, timeout=timeout)
+            self._woken = False
             item = self._items.popleft() if self._items else (STREAM_END if self._ended else None)
             dropped = self.dropped
         self._log_drops(dropped)
@@ -239,6 +334,12 @@ class SkeletonReceiver(object):
         if dropped > self._dropped_logged and (self._drop_logged_at is None or now - self._drop_logged_at >= DROP_LOG_SEC):
             print(f"[main] main loop fell behind: dropped {dropped - self._dropped_logged} oldest skeleton frame(s)")
             self._dropped_logged, self._drop_logged_at = dropped, now
+
+    def wake(self) -> None:
+        """Make a waiting get() return now (None if no frame is queued). Any thread."""
+        with self._ready:
+            self._woken = True
+            self._ready.notify_all()
 
     def stop(self) -> None:
         """Ask the thread to end; it does at its next frame, or when the transport is closed."""
@@ -405,18 +506,23 @@ def _loop(transport: ZenohTransport, settings, zones: dict, clock, view, dispatc
     last_seen: dict[str, float] = {}       # device_id -> clock() at its last raw frame
 
     transport.on_anomaly_resolved(lambda feedback: resolved.put(feedback["anomaly_id"]))
+    cameras   = CameraHealthInput(transport, wake=getattr(receiver, "wake", None))
+    rejected: set = set()                  # anomaly_ids whose publish the transport rejected (logged once)
     # Keeps this process alive on its own until the stream ends. get() returns None after MAINTENANCE_SEC
-    # without input, so results, retries, silent devices and the view keep being handled.
+    # without input (sooner for a device state or a due 4 Hz camera refresh), so results, retries, silent
+    # devices, camera health and the view keep being handled.
     while True:
-        raw_frame = receiver.get(MAINTENANCE_SEC)
+        raw_frame = receiver.get(cameras.wait(registry, clock(), MAINTENANCE_SEC))
         if raw_frame is STREAM_END:
             return
         now = clock()
         # Before this frame is processed, so a device returning from silence can't revive old events.
         forget_silent_devices(last_seen, devices, registry, now)
+        # Before any human publish below, so a new fault suspends that device's events in this same cycle.
+        _apply_camera_health(transport, registry, cameras, published, rejected, now)
         if raw_frame is None:  # Idle tick: AI results, retries, timeouts and the view still advance.
             _apply_ai(dispatcher, registry, now)
-            _finish_cycle(transport, registry, resolved, refresh, published, view, now)
+            _finish_cycle(transport, registry, resolved, refresh, published, view, now, cameras, rejected)
             continue
         if view is not None:
             view.anomalies(registry, published.snapshot())
@@ -448,15 +554,53 @@ def _loop(transport: ZenohTransport, settings, zones: dict, clock, view, dispatc
                 view.frame(frame)  # Exactly what the detectors just consumed (read-only).
             for key in created:
                 payload = registry.payload(key)  # New event: publish now, not at the next refresh.
-                if publish(transport, payload):
+                if registry.suspended(key[0]):
+                    print(f"[main] new anomaly {payload['anomaly_id']} {payload['types']} person {key[1]} from "
+                          f"{key[0]}: not published while {key[0]}'s camera is unhealthy")
+                elif publish(transport, payload):
                     published.record(payload, now)
                     print(f"[main] new anomaly {payload['anomaly_id']} {payload['types']} person {key[1]} from {key[0]}")
         _apply_ai(dispatcher, registry, now)  # Starts newly queued reviews without waiting for the next tick.
-        _finish_cycle(transport, registry, resolved, refresh, published, view, now)
+        _finish_cycle(transport, registry, resolved, refresh, published, view, now, cameras, rejected)
+
+
+def human_payloads(registry: AnomalyRegistry, device_id: str | None = None) -> list:
+    """Refresh payloads of the human events AD may send now: every unresolved one whose source device's camera
+    is not unhealthy (optionally of one device only). The registry keeps the suspended ones up to date."""
+    return [p for p in registry.payloads() if not registry.suspended(p["source_device_id"])
+            and (device_id is None or p["source_device_id"] == device_id)]
+
+
+def _apply_camera_health(transport, registry: AnomalyRegistry, cameras: CameraHealthInput, published: PublishLog,
+                         rejected: set, now: float) -> None:
+    for change, device_id in cameras.process(registry, now):
+        fault = registry.cameras.get(device_id)
+        if change == "created":
+            reasons = camera_health.reason_text(fault.reasons)
+            print(f"[main] {device_id} camera unhealthy ({reasons}): event {fault.anomaly_id}, no AI review; "
+                  f"its human anomalies are not published until the camera recovers")
+            payload = registry.camera_payload(fault)  # Publish now, not at the next 4 Hz refresh.
+            if payload is None:
+                print(f"[main] {device_id} has no pose yet: camera event published once it reports one")
+            else:
+                cameras.last_sent[payload["anomaly_id"]] = now
+                if publish(transport, payload, rejected):
+                    published.record(payload, now)
+        elif change == "changed":
+            print(f"[main] {device_id} camera unhealthy, reasons now {camera_health.reason_text(fault.reasons)} "
+                  f"(same event {fault.anomaly_id})")
+        else:
+            print(f"[main] {device_id} camera " + ("recovered" if change == "recovered" else
+                  f"event ended: no device state for {DEVICE_OFFLINE_SEC:g}s (device offline)") +
+                  ": publication of its human anomalies resumes")
+            # Resume now with the same ids and latest positions, not at the next 1 Hz refresh.
+            for payload in human_payloads(registry, device_id):
+                if publish(transport, payload):
+                    published.record(payload, now)
 
 
 def _finish_cycle(transport, registry: AnomalyRegistry, resolved: Queue, refresh: Rate, published: PublishLog,
-                  view, now: float) -> None:
+                  view, now: float, cameras: CameraHealthInput | None = None, rejected: set | None = None) -> None:
     published.prune(now)
     while not resolved.empty():
         anomaly_id = resolved.get_nowait()
@@ -468,8 +612,13 @@ def _finish_cycle(transport, registry: AnomalyRegistry, resolved: Queue, refresh
               f"not observed for {TRACK_HOLD_SEC:g}s")
 
     if refresh.due(now):
-        for payload in registry.payloads():
+        for payload in human_payloads(registry):
             if publish(transport, payload):
+                published.record(payload, now)
+    if cameras is not None:
+        for payload in cameras.refresh_payloads(registry, now):
+            cameras.last_sent[payload["anomaly_id"]] = now
+            if publish(transport, payload, rejected):
                 published.record(payload, now)
     if view is not None:
         view.anomalies(registry, published.snapshot())

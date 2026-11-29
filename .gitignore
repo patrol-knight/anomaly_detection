@@ -5,10 +5,9 @@ __pycache__/
 # System files
 .DS_Store
 
-tests/
 pytest.ini
 requirements-dev.txt
-.pytest_cache//experiment/
+.pytest_cache/
 
 /experiment
 /experiments/

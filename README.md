@@ -162,5 +162,7 @@ empty without one. It needs a display.
 
 - [docs/anomaly_detection.md](docs/anomaly_detection.md): current Temporal Resampler and Anomaly
   Detection documentation, including configuration, running, visualization and testing.
+- [docs/anomaly_detection_definitions.pdf](docs/anomaly_detection_definitions.pdf): intended anomaly
+  definitions with alert/no-alert examples. Some thresholds differ from the current implementation.
 - [docs/zenoh_transport.md](docs/zenoh_transport.md): transport documentation.
 - [docs/dev_log/](docs/dev_log/): historical development records.

@@ -201,6 +201,10 @@ Code: [`anomaly_detection/`](../anomaly_detection/). One set of detectors runs p
 normalized stream. Each detector runs on a fixed **source-time** cadence and reads a shared, read-only
 8 s history of the device's normalized frames.
 
+Intended behavior and alert/no-alert example cases for each anomaly type, including `camera_unhealthy`, are
+in [Anomaly Detection Definitions (PDF)](anomaly_detection_definitions.pdf). Some of its thresholds
+differ from the implemented rules below, which describe the current behavior.
+
 **Person position** (`map_xy`): per-axis median map XY over joints with finite XYZ. It is unknown with
 fewer than 3 such joints.
 
